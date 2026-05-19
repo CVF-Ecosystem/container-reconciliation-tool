@@ -355,3 +355,5 @@ metrics.start_metrics_server(port=9090)
 ---
 
 *Xem chi tiết tại: [USER_GUIDE.md](USER_GUIDE.md) | [ROADMAP_FIX.md](ROADMAP_FIX.md)*
+
+This repository is monitored by Devin Automation.
