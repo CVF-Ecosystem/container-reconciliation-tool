@@ -38,7 +38,7 @@ class PowerBIExporter:
         try:
             history_db = HistoryDatabase(self.output_dir)
             
-            with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
+            with pd.ExcelWriter(output_file, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
                 # Sheet 1: Daily Inventory Trend
                 df_trend = self._get_inventory_trend(history_db, days)
                 df_trend.to_excel(writer, sheet_name='Inventory_Trend', index=False)

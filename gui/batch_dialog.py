@@ -383,6 +383,15 @@ class BatchModeDialog(ttkb.Toplevel):
                 self.status_label.config(text=t("gui_batch_stopped"))
                 return
         
+        # The processor requires a fresh explicit confirmation for discontinuous periods.
+        from core.rc_integrity import period_for_slot
+        gap_pairs = [(a,b) for a,b in zip(slots_to_process, slots_to_process[1:])
+                     if period_for_slot(a.date_value,a.slot)[1] != period_for_slot(b.date_value,b.slot)[0]]
+        if gap_pairs:
+            gaps_text = '\n'.join(f'{a.display_label()} -> {b.display_label()}' for a,b in gap_pairs)
+            if not messagebox.askyesno('Xác nhận chuỗi có khoảng trống',
+                    'Mỗi kỳ sau khoảng trống phải có TỒN CŨ độc lập. Xác nhận các khoảng dưới đây?\n' + gaps_text):
+                return
         # Disable button
         self.run_btn.config(state=tk.DISABLED)
         
@@ -401,10 +410,10 @@ class BatchModeDialog(ttkb.Toplevel):
         # V5.1: Run in thread using run_batch_slots
         def run_thread():
             try:
-                results = self.processor.run_batch_slots(slots_to_process)
+                results = self.processor.run_batch_slots(slots_to_process, confirm_callback=lambda _msg: bool(gap_pairs))
                 self.after(0, lambda: self.on_batch_complete(results))
             except Exception as e:
-                self.after(0, lambda: self.on_batch_error(str(e)))
+                self.after(0, lambda msg=str(e): self.on_batch_error(msg))
         
         threading.Thread(target=run_thread, daemon=True).start()
     
@@ -418,11 +427,15 @@ class BatchModeDialog(ttkb.Toplevel):
         time_str = self._format_elapsed_time(elapsed_time)
         
         # V5.0: Send email notification if enabled
-        self._send_email_notification(results, success, total)
+        # RC2: no automatic SMTP path from batch completion.
         
         complete_msg = t("gui_batch_complete_msg", success, total)
         complete_msg += f"\n\n{t('gui_batch_complete_time', time_str)}"
-        messagebox.showinfo(t("gui_batch_complete"), complete_msg)
+        review = sum(r.get('data_status') != 'NO_KNOWN_EXCEPTION' for r in results if r.get('success'))
+        if success != total or review:
+            messagebox.showwarning('Batch cần xác minh', complete_msg + f"\n{review} kỳ đã xử lý nhưng cần xác minh. Email tự động tắt.")
+        else:
+            messagebox.showinfo(t("gui_batch_complete"), complete_msg)
     
     def _format_elapsed_time(self, seconds):
         """V5.7: Format elapsed time to human readable string"""
@@ -438,60 +451,8 @@ class BatchModeDialog(ttkb.Toplevel):
             return f"{hours} giờ {mins} phút"
     
     def _send_email_notification(self, results, success_count, total_count):
-        """V5.0: Send email notification after batch completion."""
-        try:
-            config_parser = configparser.ConfigParser()
-            config_path = Path("gui_settings.ini")
-            
-            if not config_path.exists():
-                return
-            
-            config_parser.read(config_path)
-            
-            if not config_parser.getboolean('Email', 'enabled', fallback=False):
-                return
-            
-            recipients_str = config_parser.get('Email', 'recipients', fallback='')
-            if not recipients_str:
-                return
-            
-            recipients = [r.strip() for r in recipients_str.split(',') if r.strip()]
-            if not recipients:
-                return
-            
-            smtp_config = {
-                'server': config_parser.get('Email', 'smtp_server', fallback='smtp.gmail.com'),
-                'port': int(config_parser.get('Email', 'smtp_port', fallback='587')),
-                'email': config_parser.get('Email', 'smtp_user', fallback=''),
-                'password': config_parser.get('Email', 'smtp_password', fallback='')
-            }
-            
-            if not smtp_config['email'] or not smtp_config['password']:
-                logging.warning("Email credentials not configured")
-                return
-            
-            from utils.email_notifier import send_reconciliation_notification
-            
-            date_str = datetime.now().strftime('%d/%m/%Y')
-            
-            # Create combined results for email
-            combined_results = {'main_results': {'counts': {}}}
-            if results:
-                # Use the last successful result
-                for r in reversed(results):
-                    if r.get('success') and r.get('summary_df') is not None:
-                        combined_results = r
-                        break
-            
-            logging.info(f"Đang gửi email thông báo đến {', '.join(recipients)}...")
-            
-            if send_reconciliation_notification(combined_results, date_str, recipients, smtp_config):
-                logging.info("✅ Đã gửi email thông báo!")
-            else:
-                logging.warning("❌ Không thể gửi email")
-                
-        except Exception as e:
-            logging.warning(f"Email notification failed: {e}")
+        logging.info('RC2: email tự động tắt; chỉ xuất file xem trước.')
+        return None
     
     def on_batch_error(self, error_msg):
         self.run_btn.config(state=tk.NORMAL)

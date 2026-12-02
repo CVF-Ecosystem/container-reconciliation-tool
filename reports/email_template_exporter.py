@@ -1,3 +1,4 @@
+from utils.rc_excel import write_text_excel
 # File: reports/email_template_exporter.py
 # @2026 v1.0: Xuất file theo template chuẩn BIEN DONG và TON BAI để gửi email cho hãng tàu
 
@@ -229,90 +230,9 @@ def _map_to_template(df: pd.DataFrame, column_mapping: Dict[str, str],
     return result
 
 
-def enrich_with_raw_gate_data(
-    df_bien_dong: pd.DataFrame,
-    df_gate_in: pd.DataFrame = None,
-    df_gate_out: pd.DataFrame = None
-) -> pd.DataFrame:
-    """
-    V5.6: Bổ sung dữ liệu từ raw gate files vào biến động.
-    
-    Merge các cột thời gian và thông tin chi tiết từ gate data gốc
-    mà không có trong inventory change results.
-    
-    Args:
-        df_bien_dong: DataFrame biến động (từ inventory change)
-        df_gate_in: DataFrame Gate In gốc (raw data)
-        df_gate_out: DataFrame Gate Out gốc (raw data)
-        
-    Returns:
-        DataFrame biến động đã được bổ sung thông tin từ gate
-    """
-    if df_bien_dong.empty:
-        return df_bien_dong
-    
-    # Columns to enrich from raw gate data
-    enrich_columns = [
-        'Xe vào cổng', 'Container vào bãi', 'Container ra bãi', 'Xe ra cổng',
-        'Cổng vào', 'Cổng ra', 'Phương tiện', 'Số xe / Sà lan', 'Số rơmooc',
-        'Tình trạng Container', 'PTGN', 'ĐTTT', 'HTTT', 'Số hóa đơn', 'Số PTC',
-        Col.XE_VAO_CONG, Col.CONT_VAO_BAI, Col.CONT_RA_BAI, Col.XE_RA_CONG
-    ]
-    
-    df_result = df_bien_dong.copy()
-    
-    # Helper to merge gate data
-    def merge_from_gate(df_target, df_source, direction: str):
-        """Merge columns từ gate data vào target."""
-        if df_source is None or df_source.empty:
-            return df_target
-        
-        if Col.CONTAINER not in df_source.columns:
-            return df_target
-        
-        # Lấy các cột có trong gate source nhưng không có trong target
-        cols_to_add = [c for c in enrich_columns if c in df_source.columns and c not in df_target.columns]
-        cols_to_fill = [c for c in enrich_columns if c in df_source.columns and c in df_target.columns]
-        
-        if not cols_to_add and not cols_to_fill:
-            return df_target
-        
-        # Tạo lookup dict từ gate data (container -> row data)
-        gate_lookup = {}
-        for _, row in df_source.iterrows():
-            cont = row.get(Col.CONTAINER)
-            if cont and pd.notna(cont):
-                # Nếu đã có, giữ bản ghi mới nhất (có thể dựa trên thời gian)
-                gate_lookup[cont] = row
-        
-        # Merge data
-        for idx, row in df_target.iterrows():
-            cont = row.get(Col.CONTAINER)
-            if cont and cont in gate_lookup:
-                gate_row = gate_lookup[cont]
-                # Add missing columns
-                for col in cols_to_add:
-                    if col not in df_target.columns:
-                        df_target[col] = None
-                    df_target.at[idx, col] = gate_row.get(col)
-                # Fill empty values
-                for col in cols_to_fill:
-                    if pd.isna(df_target.at[idx, col]):
-                        df_target.at[idx, col] = gate_row.get(col)
-        
-        return df_target
-    
-    # Merge từ Gate In
-    if df_gate_in is not None and not df_gate_in.empty:
-        df_result = merge_from_gate(df_result, df_gate_in, 'IN')
-        logging.info(f"[Enrich] Merged columns from Gate In ({len(df_gate_in)} records)")
-    
-    # Merge từ Gate Out
-    if df_gate_out is not None and not df_gate_out.empty:
-        df_result = merge_from_gate(df_result, df_gate_out, 'OUT')
-        logging.info(f"[Enrich] Merged columns from Gate Out ({len(df_gate_out)} records)")
-    
-    return df_result
+def enrich_with_raw_gate_data(df_bien_dong: pd.DataFrame, df_gate_in: pd.DataFrame = None, df_gate_out: pd.DataFrame = None) -> pd.DataFrame:
+    from core.rc_events import enrich_gate_evidence
+    return enrich_gate_evidence(df_bien_dong, df_gate_in, df_gate_out)
 
 
 def filter_by_operator(df: pd.DataFrame, operator_name: str, 
@@ -336,78 +256,21 @@ def filter_by_operator(df: pd.DataFrame, operator_name: str,
                 break
     
     if operator_col is None or operator_col not in df.columns:
-        logging.warning(f"Không tìm thấy cột operator trong DataFrame")
-        return df
+        raise ValueError("Không tìm thấy cột hãng; từ chối xuất dữ liệu để tránh lộ chéo hãng.")
     
     # Lấy danh sách mã của hãng
     operator_codes = get_operator_codes(operator_name)
     
     # Lọc
-    mask = df[operator_col].isin(operator_codes) | (df[operator_col] == operator_name)
+    normalized = df[operator_col].astype('string').str.strip().str.upper()
+    accepted = {str(code).strip().upper() for code in operator_codes} | {str(operator_name).strip().upper()}
+    mask = normalized.isin(accepted)
     return df[mask].copy()
 
 
 def filter_gate_only(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Filter biến động chỉ giữ lại Gate In và Gate Out.
-    Loại bỏ: nhập tàu, xuất tàu, shifting.
-    
-    Args:
-        df: DataFrame biến động
-        
-    Returns:
-        DataFrame chỉ chứa giao dịch qua cổng (gate in/out)
-    """
-    if df.empty:
-        return df
-    
-    original_count = len(df)
-    
-    # Check for SourceKey column (from raw_data)
-    if Col.SOURCE_KEY in df.columns:
-        # Filter by SourceKey: keep gate_in and gate_out only
-        mask = df[Col.SOURCE_KEY].str.lower().str.contains('gate', na=False)
-        if mask.any():
-            filtered = df[mask].copy()
-            logging.info(f"[GateFilter] Filtered by SourceKey: {len(filtered)}/{original_count} containers")
-            return filtered
-    
-    # Check for NguonGoc column (from inventory_change_results)
-    if 'NguonGoc' in df.columns:
-        # Keep only records with gate-related source
-        gate_sources = ['Gate In', 'Gate Out', 'Cổng vào', 'Cổng ra', 'GATE']
-        mask = df['NguonGoc'].str.upper().str.contains('GATE|CỔNG', na=False, regex=True)
-        if mask.any():
-            filtered = df[mask].copy()
-            logging.info(f"[GateFilter] Filtered by NguonGoc: {len(filtered)}/{original_count} containers")
-            return filtered
-    
-    # Filter by Phương án - exclude vessel movements and shifting
-    if Col.PHUONG_AN in df.columns:
-        # Define patterns to EXCLUDE (vessel and shifting movements)
-        exclude_patterns = [
-            'NHẬP TÀU', 'NHAP TAU', 'DISCHARGE',
-            'XUẤT TÀU', 'XUAT TAU', 'LOADING',
-            'SHIFTING', 'RESTOW', 'N-RESTOW', 'X-RESTOW'
-        ]
-        
-        # Create case-insensitive exclusion mask
-        exclude_mask = df[Col.PHUONG_AN].str.upper().str.contains(
-            '|'.join(exclude_patterns), na=False
-        )
-        
-        # Only filter if it doesn't remove ALL records
-        filtered = df[~exclude_mask].copy()
-        if not filtered.empty:
-            logging.info(f"[GateFilter] Filtered by Phương án: {len(filtered)}/{original_count} containers")
-            return filtered
-        else:
-            logging.warning(f"[GateFilter] Phương án filter would remove all data, returning original")
-            return df
-    
-    # V5.6 FIX: If no proper filter could be applied, return original data with warning
-    logging.warning(f"[GateFilter] No filter applied - returning all {original_count} records")
-    return df
+    from core.rc_events import gate_only
+    return gate_only(df)
 
 
 def export_bien_dong_for_operator(
@@ -448,7 +311,7 @@ def export_bien_dong_for_operator(
         filepath = output_dir / filename
         
         # Xuất file
-        df_template.to_excel(filepath, index=False, sheet_name='BIEN DONG')
+        write_text_excel(df_template, filepath, sheet_name='BIEN DONG')
         logging.info(f"✅ Đã xuất: {filename} ({len(df_filtered)} containers)")
         
         return filepath
@@ -617,7 +480,7 @@ def export_ton_bai_for_operator_v55(
         filepath = output_dir / filename
         
         # Xuất file với nhiều sheet
-        with pd.ExcelWriter(filepath, engine='openpyxl') as writer:
+        with pd.ExcelWriter(filepath, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             # Sheet 1: TON BAI chính (đã loại Stacking/Incoming)
             df_main_template.to_excel(writer, sheet_name='TON BAI', index=False)
             
@@ -672,7 +535,7 @@ def export_ton_bai_for_operator(
         filepath = output_dir / filename
         
         # Xuất file
-        df_template.to_excel(filepath, index=False, sheet_name='TON BAI')
+        write_text_excel(df_template, filepath, sheet_name='TON BAI')
         logging.info(f"✅ Đã xuất: {filename} ({len(df_filtered)} containers)")
         
         return filepath
@@ -811,13 +674,13 @@ def export_large_file_chunked(
     
     if total_rows <= chunk_size:
         # File nhỏ, xuất bình thường
-        df.to_excel(filepath, index=False, sheet_name=sheet_name)
+        write_text_excel(df, filepath, sheet_name=sheet_name)
         return filepath
     
     logging.info(f"[CHUNKED] Xuất file lớn {total_rows:,} rows theo chunks...")
     
     # Sử dụng xlsxwriter cho hiệu suất tốt hơn với file lớn
-    with pd.ExcelWriter(filepath, engine='xlsxwriter') as writer:
+    with pd.ExcelWriter(filepath, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
         df.to_excel(writer, index=False, sheet_name=sheet_name)
         
         # Tối ưu memory

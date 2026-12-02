@@ -390,7 +390,7 @@ class HangTauExportDialog(ttkb.Toplevel):
             df_summary = pd.DataFrame(summary_data)
             
             # Write to export file
-            with pd.ExcelWriter(export_path, engine='xlsxwriter') as writer:
+            with pd.ExcelWriter(export_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
                 df_summary.to_excel(writer, sheet_name="Tong_Hop", index=False)
                 
                 if not df_ton_cu.empty:

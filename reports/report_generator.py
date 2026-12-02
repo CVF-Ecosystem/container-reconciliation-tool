@@ -113,10 +113,10 @@ def _add_total_row(df: pd.DataFrame) -> pd.DataFrame:
     df_with_total = pd.concat([df, pd.DataFrame([total_row])], ignore_index=True)
     return df_with_total
 
-def _write_sheet(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str, include_index: bool = False, add_total: bool = True) -> None:
+def _write_sheet(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str, include_index: bool = False, add_total: bool = False) -> None:
     """Helper để ghi 1 sheet với format và dòng tổng."""
-    if df is None or df.empty:
-        return
+    if df is None or (df.empty and not len(df.columns)):
+        df = pd.DataFrame(columns=['Status'])
     sheet_name_clean = sheet_name.replace(" ", "_")[:31]
     
     # Thêm dòng tổng nếu cần
@@ -126,6 +126,8 @@ def _write_sheet(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str, incl
         df_to_write = df
     
     df_to_write.to_excel(writer, sheet_name=sheet_name_clean, index=include_index)
+    from utils.rc_excel import literalize_sheet
+    literalize_sheet(writer, sheet_name_clean)
     _auto_format_excel(writer, df_to_write if not include_index else df_to_write.reset_index(), sheet_name_clean)
 
 def _create_phuong_an_breakdown(raw_data: Dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -256,6 +258,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
     """
     V4.5.1: Tạo báo cáo với SUMMARY chi tiết theo Phương án.
     """
+    all_results["report_errors"] = []
     report_folder = all_results["report_folder"]
     main_results = all_results["main_results"]
     operator_analysis_result = all_results["operator_analysis_result"]
@@ -320,48 +323,53 @@ def create_reports(all_results: Dict[str, Any]) -> None:
                 
     except Exception as e:
         logging.error(f"Lỗi khi tạo SUMMARY: {e}")
+        all_results["report_errors"].append(f"SUMMARY: {e}")
     
     # ========================================
     # FILE 2: TON_BAI_CHUAN.xlsx - Container khớp
     # ========================================
     ton_chuan_path = report_folder / "2. TON_BAI_CHUAN.xlsx"
     try:
-        with pd.ExcelWriter(ton_chuan_path, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(ton_chuan_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             _write_sheet(writer, main_results.get('ton_chuan'), "Ton_Chuan")
     except Exception as e:
         logging.error(f"Lỗi khi tạo TON_BAI_CHUAN: {e}")
+        all_results["report_errors"].append(f"TON_BAI_CHUAN: {e}")
     
     # ========================================
     # FILE 3: CHENH_LECH.xlsx - Container (+) và (-)
     # ========================================
     chenh_lech_path = report_folder / "3. CHENH_LECH.xlsx"
     try:
-        with pd.ExcelWriter(chenh_lech_path, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(chenh_lech_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             _write_sheet(writer, main_results.get('chenh_lech_am'), "Co_Lenh_Chua_Ve")
             _write_sheet(writer, main_results.get('chenh_lech_duong'), "Ton_Chua_Co_Lenh")
             _write_sheet(writer, main_results.get('bien_dong_fe'), "Bien_Dong_FE_CFS")
             _write_sheet(writer, main_results.get('sai_thong_tin'), "Sai_Thong_Tin")
+            _write_sheet(writer, main_results.get('operator_mismatch'), "Doi_Hang_Can_Xac_Minh")
             _write_sheet(writer, main_results.get('xuat_tau_van_ton'), "Xuat_Tau_Van_Ton_LOI")
     except Exception as e:
         logging.error(f"Lỗi khi tạo CHENH_LECH: {e}")
+        all_results["report_errors"].append(f"CHENH_LECH: {e}")
     
     # ========================================
     # FILE 4: DAO_CHUYEN_NOI_BAI.xlsx - Position Shift
     # ========================================
     dao_chuyen_path = report_folder / "4. DAO_CHUYEN_NOI_BAI.xlsx"
     try:
-        with pd.ExcelWriter(dao_chuyen_path, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(dao_chuyen_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             _write_sheet(writer, main_results.get('dao_chuyen_noi_bai'), "Dao_Chuyen_Vi_Tri")
             _write_sheet(writer, main_results.get('pending_shifting'), "Restow_Dang_Cho")
     except Exception as e:
         logging.error(f"Lỗi khi tạo DAO_CHUYEN_NOI_BAI: {e}")
+        all_results["report_errors"].append(f"DAO_CHUYEN_NOI_BAI: {e}")
     
     # ========================================
     # FILE 5: BIEN_DONG_CHI_TIET.xlsx - VÀO/RA theo nguồn
     # ========================================
     bien_dong_path = report_folder / "5. BIEN_DONG_CHI_TIET.xlsx"
     try:
-        with pd.ExcelWriter(bien_dong_path, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(bien_dong_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             df_moi_vao = inventory_change_results.get('moi_vao_bai', pd.DataFrame())
             df_da_roi = inventory_change_results.get('da_roi_bai', pd.DataFrame())
             
@@ -397,6 +405,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
                     
     except Exception as e:
         logging.error(f"Lỗi khi tạo BIEN_DONG_CHI_TIET: {e}")
+        all_results["report_errors"].append(f"BIEN_DONG_CHI_TIET: {e}")
     
     # ========================================
     # FILE 6: TON_THEO_HANG - Tách file riêng cho từng hãng (V5.1.4)
@@ -446,7 +455,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
             safe_name = lines_name.replace(' ', '_').replace('/', '_')
             file_path = hang_folder / f"TON_{safe_name}.xlsx"
             
-            with pd.ExcelWriter(file_path, engine='xlsxwriter') as writer:
+            with pd.ExcelWriter(file_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
                 # Lọc dữ liệu theo hãng
                 df_cu_hang = details_ton_cu[details_ton_cu['Lines'] == lines_name].copy() if not details_ton_cu.empty and 'Lines' in details_ton_cu.columns else pd.DataFrame()
                 df_moi_hang = details_ton_moi[details_ton_moi['Lines'] == lines_name].copy() if not details_ton_moi.empty and 'Lines' in details_ton_moi.columns else pd.DataFrame()
@@ -502,15 +511,18 @@ def create_reports(all_results: Dict[str, Any]) -> None:
         
         # Tạo file tổng hợp TẤT CẢ HÃNG
         tong_hop_path = hang_folder / "0_TONG_HOP_TAT_CA.xlsx"
-        with pd.ExcelWriter(tong_hop_path, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(tong_hop_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             if isinstance(summary_op, pd.DataFrame) and not summary_op.empty:
                 df_with_index = summary_op.reset_index()
                 df_with_total = _add_total_row(df_with_index)
                 df_with_total.to_excel(writer, sheet_name="Tong_Hop", index=False)
+            else:
+                _write_sheet(writer, pd.DataFrame(columns=["Lines", "Tồn Cũ", "Tồn Mới", "Biến Động"]), "Tong_Hop")
         
         logging.info(f"[TON_THEO_HANG] Đã tạo {len(all_lines)} file riêng theo hãng")
     except Exception as e:
         logging.error(f"Lỗi khi tạo TON_THEO_HANG: {e}")
+        all_results["report_errors"].append(f"TON_THEO_HANG: {e}")
     
     # ========================================
     # FILE 7_Email_Templates: Xuất theo template cho email hãng tàu (V5.2)
@@ -552,6 +564,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
                     logging.info("[EMAIL_TEMPLATES] Đã bổ sung thông tin từ raw gate data")
                 except Exception as enrich_err:
                     logging.warning(f"[EMAIL_TEMPLATES] Không thể enrich data: {enrich_err}")
+                    all_results["report_errors"].append(f"EMAIL_TEMPLATES enrichment: {enrich_err}")
             
             export_results = export_all_operators(
                 df_bien_dong=df_bien_dong_email,
@@ -564,6 +577,14 @@ def create_reports(all_results: Dict[str, Any]) -> None:
                 df_gate_out=df_gate_out,
                 enable_stacking_incoming_filter=True
             )
+            from reports.email_template_exporter import get_operator_list, filter_by_operator, filter_gate_only
+            for operator in get_operator_list():
+                outputs = export_results.get(operator, {})
+                expected_stock = not filter_by_operator(df_ton_bai_email, operator).empty
+                expected_move = not filter_gate_only(filter_by_operator(df_bien_dong_email, operator)).empty
+                for label, required in (('ton_bai', expected_stock), ('bien_dong', expected_move)):
+                    if required and (not outputs.get(label) or not Path(outputs[label]).is_file()):
+                        all_results['report_errors'].append(f'{operator}: missing {label} template')
             logging.info(f"[EMAIL_TEMPLATES] Đã tạo files email cho {len(export_results)} hãng tại: {email_folder}")
 
 
@@ -588,8 +609,10 @@ def create_reports(all_results: Dict[str, Any]) -> None:
             
     except ImportError:
         logging.warning("[EMAIL_TEMPLATES] Module email_template_exporter chưa được cài đặt")
+        all_results["report_errors"].append("EMAIL_TEMPLATES: module unavailable")
     except Exception as e:
         logging.error(f"Lỗi khi tạo EMAIL_TEMPLATES: {e}")
+        all_results["report_errors"].append(f"EMAIL_TEMPLATES: {e}")
     
     # ========================================
     # FILE 8: MASTER_LOG.xlsx - Tra cứu
@@ -598,11 +621,12 @@ def create_reports(all_results: Dict[str, Any]) -> None:
     try:
         df_master = main_results.get('master_log', pd.DataFrame())
         if not df_master.empty:
-            with pd.ExcelWriter(master_log_path, engine='xlsxwriter') as writer:
+            with pd.ExcelWriter(master_log_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
                 _write_sheet(writer, df_master, "All_Moves")
                 _write_sheet(writer, main_results.get('timeline'), "Timeline")
     except Exception as e:
         logging.error(f"Lỗi khi tạo MASTER_LOG: {e}")
+        all_results["report_errors"].append(f"MASTER_LOG: {e}")
     
     # ========================================
     # FILE 9: V5.1 MOVEMENT_SUMMARY.xlsx - Biến động chi tiết
@@ -611,7 +635,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
         movement_path = report_folder / "9. MOVEMENT_SUMMARY.xlsx"
         try:
             df_movement, balance_info = generate_full_movement_report(raw_data)
-            with pd.ExcelWriter(movement_path, engine='xlsxwriter') as writer:
+            with pd.ExcelWriter(movement_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
                 # Sheet 1: Tổng hợp biến động
                 _write_sheet(writer, df_movement, "Tong_Hop_Bien_Dong", add_total=False)
                 
@@ -652,6 +676,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
             logging.info(f"Đã tạo file Movement Summary: {movement_path}")
         except Exception as e:
             logging.error(f"Lỗi khi tạo MOVEMENT_SUMMARY: {e}")
+            all_results["report_errors"].append(f"MOVEMENT_SUMMARY: {e}")
 
     
     # ========================================
@@ -661,7 +686,7 @@ def create_reports(all_results: Dict[str, Any]) -> None:
     if v51_results:
         v51_path = report_folder / "10. ERRORS_V51.xlsx"
         try:
-            with pd.ExcelWriter(v51_path, engine='xlsxwriter') as writer:
+            with pd.ExcelWriter(v51_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
                 has_data = False
                 
                 # Sheet: Container thiếu phương án
@@ -694,5 +719,6 @@ def create_reports(all_results: Dict[str, Any]) -> None:
                     logging.info("V5.1: Không có lỗi nào được phát hiện.")
         except Exception as e:
             logging.error(f"Lỗi khi tạo ERRORS_V51: {e}")
+            all_results["report_errors"].append(f"ERRORS_V51: {e}")
     
     logging.info(f"Hoàn tất! Báo cáo đã được tạo tại: {report_folder}")

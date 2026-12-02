@@ -116,6 +116,8 @@ def _save_result_record(metadata: Dict[str, Any], output_dir: Path):
 
 def load_result_metadata(output_dir: Path) -> Dict[str, Any] | None:
     """Load the JSON/SQLite latest-result metadata without unpickling arbitrary objects."""
+    from core.rc_publish import current_state
+    output_dir = current_state(output_dir)
     metadata_path = output_dir / RESULTS_METADATA_FILENAME
     if metadata_path.exists():
         try:
@@ -154,25 +156,17 @@ def load_result_metadata(output_dir: Path) -> Dict[str, Any] | None:
 
 
 def save_results(results: Dict[str, Any], output_dir: Path):
-    """Lưu kết quả: pickle legacy cho desktop, JSON/SQLite metadata cho API/server."""
-    results_path = output_dir / RESULTS_FILENAME
-    try:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        payload = pickle.dumps(results)
-        checksum = __import__("hashlib").sha256(payload).hexdigest()
-        _atomic_write_bytes(results_path, payload)
-
-        metadata = _result_metadata(results, checksum=checksum)
-        _atomic_write_text(
-            output_dir / RESULTS_METADATA_FILENAME,
-            json.dumps(metadata, ensure_ascii=False, indent=2),
-        )
-        _save_result_record(metadata, output_dir)
-        logging.info(f"Đã lưu kết quả trung gian vào: {results_path}")
-    except (IOError, OSError) as e:
-        logging.error(f"Lỗi khi lưu kết quả trung gian: {e}")
-    except Exception as e:
-        logging.error(f"Lỗi không xác định khi lưu kết quả: {e}")
+    import hashlib
+    output_dir.mkdir(parents=True, exist_ok=True)
+    mode = os.getenv("APP_MODE", "").lower()
+    allow_pickle = mode not in {"api-server", "api_server", "server"} and os.getenv("DISABLE_PICKLE_STATE") != "1"
+    payload = pickle.dumps(results) if allow_pickle else None
+    checksum = hashlib.sha256(payload).hexdigest() if payload is not None else None
+    metadata = _result_metadata(results, checksum=checksum)
+    _save_result_record(metadata, output_dir)
+    if payload is not None:
+        _atomic_write_bytes(output_dir / RESULTS_FILENAME, payload)
+    _atomic_write_text(output_dir / RESULTS_METADATA_FILENAME, json.dumps(metadata, ensure_ascii=False, indent=2))
 
 def load_results(output_dir: Path, allow_pickle: bool | None = None) -> Dict[str, Any] | None:
     """
@@ -192,13 +186,26 @@ def load_results(output_dir: Path, allow_pickle: bool | None = None) -> Dict[str
         logging.warning("Pickle result loading is disabled in server mode.")
         return None
 
+    from core.rc_publish import current_state
+    output_dir = current_state(output_dir)
     results_path = output_dir / RESULTS_FILENAME
     if not results_path.exists():
         logging.warning("Không tìm thấy file kết quả trung gian (latest_results.pkl).")
         return None
     try:
-        with open(results_path, 'rb') as f:
-            results = pickle.load(f)
+        import hashlib
+        payload = results_path.read_bytes()
+        metadata = load_result_metadata(output_dir)
+        if not metadata or metadata.get("checksum_sha256") != hashlib.sha256(payload).hexdigest():
+            logging.error("Pickle checksum missing/mismatch; regenerate results from trusted input.")
+            return None
+        folder = metadata.get("report_folder")
+        manifest = Path(folder) / "run_manifest.json" if folder else None
+        if manifest and manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("status") != "SUCCESS":
+            logging.error("Latest run is not published SUCCESS.")
+            return None
+        # A checksum detects corruption, not a malicious actor with write access to both files.
+        results = pickle.loads(payload)
         logging.info(f"Đã tải thành công kết quả từ: {results_path}")
         return results
     except (IOError, OSError) as e:
@@ -209,38 +216,24 @@ def load_results(output_dir: Path, allow_pickle: bool | None = None) -> Dict[str
         logging.error(f"Lỗi không xác định khi tải kết quả: {e}")
         return None
 
-def find_input_files_from_dir(input_dir: Path) -> Dict[str, str]:
-    """Quét một thư mục và tìm các file đầu vào dựa trên FILE_PATTERNS."""
-    logging.info(f"--- BẮT ĐẦU QUÉT FILE TRONG: {input_dir} ---")
-    found_files: Dict[str, str] = {}
-    try:
-        input_filenames = os.listdir(input_dir)
-    except FileNotFoundError:
-        logging.error(f"Thư mục đầu vào không tồn tại: {input_dir}")
-        return {}
-
-    for key, patterns in config.FILE_PATTERNS.items():
-        file_found_for_key = False
-        for fname in input_filenames:
-            if any(fname.upper().startswith(pattern.upper()) for pattern in patterns):
-                if key in found_files:
-                    logging.warning(f"  -> Cảnh báo: Tìm thấy nhiều file cho key '{key}'. Đang sử dụng '{found_files[key]}' và bỏ qua '{fname}'.")
-                else:
-                    logging.info(f"  -> Đã chọn file cho '{key}': {fname}")
-                    found_files[key] = fname
-                    file_found_for_key = True
-                    break
-        if not file_found_for_key:
-            # Chỉ log debug vì data đã được cleaned và tách riêng
-            logging.debug(f"  -> Không tìm thấy file nào cho key '{key}'.")
-
-    for req_key in config.REQUIRED_FILES:
-        if req_key not in found_files:
-            logging.error(f"Lỗi nghiêm trọng: Thiếu file bắt buộc '{req_key}'.")
-            return {}
-            
-    logging.info("--- KẾT THÚC QUÉT FILE ---")
-    return found_files
+def find_input_files_from_dir(input_dir: Path, *, require_current_stock: bool = True) -> Dict[str, str]:
+    from core.batch_processor import identify_file_type, is_source_workbook
+    if not input_dir.is_dir():
+        raise DataLoadError(f"Thư mục đầu vào không tồn tại: {input_dir}")
+    found = {}
+    for path in sorted(input_dir.iterdir(), key=lambda item: item.name.casefold()):
+        if not path.is_file() or not is_source_workbook(path.name):
+            continue
+        key = identify_file_type(path.name)
+        if not key:
+            logging.warning("Không nhận diện file: %s", path.name)
+            continue
+        if key in found:
+            raise ValidationError(f"Trùng nguồn {key}: {found[key]} / {path.name}.")
+        found[key] = path.name
+    if require_current_stock and any(key not in found for key in config.REQUIRED_FILES):
+        raise DataLoadError("Thiếu file TỒN MỚI.")
+    return found
 
 def create_summary_dataframe(main_results: Dict, simple_results: Dict, inventory_change_results: Dict) -> pd.DataFrame:
     """Tạo DataFrame summary từ các kết quả đối soát để tái sử dụng."""
@@ -278,11 +271,11 @@ def create_summary_dataframe(main_results: Dict, simple_results: Dict, inventory
     khop_hoan_toan_total = khop_chuan + main_counts.get('van_ton_ok', 0)
     
     # Chỉ hiện CẢNH BÁO nếu có lỗi thật
-    van_ton_thuc_count = main_counts.get('van_ton_thuc', 0)
+    van_ton_thuc_count = main_counts.get('xuat_tau_van_ton', 0)
     
     # Chỉ giữ lại các chỉ số quan trọng cho nghiệp vụ
     
-    dao_chuyen_total = dao_chuyen + sai_thong_tin
+    dao_chuyen_total = dao_chuyen
     
     tong_ton_bai = khop_hoan_toan_total + dao_chuyen_total + chenh_lech_duong
     
@@ -296,6 +289,9 @@ def create_summary_dataframe(main_results: Dict, simple_results: Dict, inventory
         ('Roi bai khong co chung tu', len(cont_roi_bai_khong_chung_tu)),
         ('Khop hoan toan', khop_hoan_toan_total),
         ('Dao chuyen vi tri', dao_chuyen_total),
+        ('Sai thong tin', sai_thong_tin),
+        ('Chenh lech am', chenh_lech_am),
+        ('Bien dong FE CFS (can kiem tra)', main_counts.get('bien_dong_fe', 0)),
         ('Ton bai chua co du lieu nguon', chenh_lech_duong),
         ('TONG TON BAI', get_len('ton_moi')),
     ]
@@ -320,232 +316,21 @@ def create_summary_dataframe(main_results: Dict, simple_results: Dict, inventory
     return pd.DataFrame({'Hang muc': hang_muc, 'So luong': so_luong})
 
 # <<< NÂNG CẤP: Thêm các hàm callback để giao tiếp với GUI >>>
-def run_full_reconciliation_process(
-    input_dir: Path, 
-    output_dir: Path,
-    update_status: Optional[Callable[[str], None]] = None,
-    update_progress: Optional[Callable[[int], None]] = None,
-    confirm_missing_ton_cu: Optional[Callable[[str], bool]] = None
-) -> Path:
-    """
-    Execute the complete container inventory reconciliation workflow.
-    
-    This is the main entry point for the reconciliation process. It orchestrates
-    all data loading, validation, reconciliation, and reporting steps.
-    
-    Args:
-        input_dir: Directory containing input Excel files (TON CU, TON MOI, etc.)
-        output_dir: Directory where reports and results will be saved.
-        update_status: Optional callback function to receive status messages (for GUI).
-        update_progress: Optional callback function to receive progress (0-100) updates.
-        confirm_missing_ton_cu: Optional callback to ask user when TON CU is missing.
-            Should return True to continue (load from DB), False to abort.
-    
-    Returns:
-        Path: The directory path where all generated reports are saved.
-    
-    Raises:
-        ValueError: If required input files are not found or data structure is invalid.
-        RuntimeError: If the reconciliation process fails unexpectedly.
-    
-    Example:
-        >>> from core_logic import run_full_reconciliation_process
-        >>> report_path = run_full_reconciliation_process(
-        ...     Path('./data_input'),
-        ...     Path('./data_output')
-        ... )
-        >>> print(f"Reports saved to: {report_path}")
-    """
+def run_full_reconciliation_process(input_dir: Path, output_dir: Path,
+        update_status=None, update_progress=None, confirm_missing_ton_cu=None,
+        period_date=None, time_slot=None) -> Path:
     from core.pipeline import PipelineContext, ReconciliationPipeline
-
-    ctx = PipelineContext(
-        input_dir=input_dir,
-        output_dir=output_dir,
-        update_status=update_status,
-        update_progress=update_progress,
-        confirm_missing_ton_cu=confirm_missing_ton_cu,
-    )
-    result_ctx = ReconciliationPipeline().run(ctx)
-    if result_ctx.report_folder is None:
-        raise ReconciliationError("Pipeline completed without a report folder.")
-    return result_ctx.report_folder
-
-    def _update_status(message):
-        logging.info(message)
-        if update_status:
-            update_status(message)
-
-    def _update_progress(value):
-        if update_progress:
-            update_progress(value)
-
-    # 1. Thiết lập môi trường
-    _update_status("Bắt đầu quy trình đối soát...")
-    _update_progress(0)
-    run_time = datetime.now()
-    date_part = run_time.strftime("N%d.%m.%Y")
-    time_part = run_time.strftime("%Hh%M")
-    report_folder = output_dir / f"Report_{date_part}_{time_part}"
-    report_folder.mkdir(parents=True, exist_ok=True)
-
-    # 2. Tìm và tải dữ liệu
-    _update_status("Đang tìm kiếm file đầu vào...")
-    files_to_process = find_input_files_from_dir(input_dir)
-    if not files_to_process:
-        raise DataLoadError(
-            "Không tìm thấy các file đầu vào cần thiết.",
-            {"input_dir": str(input_dir)}
-        )
-    _update_progress(10)
-    
-    ton_cu_from_db = None
-    if 'ton_cu' not in files_to_process:
-        _update_status("⚠️ CẢNH BÁO: Không tìm thấy file TON CU!")
-        
-        # Kiểm tra database có snapshot không
-        history_db = HistoryDatabase(output_dir)
-        available_dates = history_db.get_available_dates(limit=1)
-        
-        if available_dates:
-            msg = f"Không tìm thấy file TON CU.\nCó snapshot ngày {available_dates[0]} trong database.\nBạn muốn sử dụng snapshot này làm TON CU?"
-        else:
-            msg = "Không tìm thấy file TON CU và không có snapshot trong database.\nBạn có muốn tiếp tục mà không có TON CU?"
-        
-        # Gọi callback hỏi user
-        if confirm_missing_ton_cu:
-            user_confirmed = confirm_missing_ton_cu(msg)
-            if not user_confirmed:
-                raise DataLoadError(
-                    "Người dùng hủy vì thiếu file TON CU.",
-                    {"action": "user_cancelled"}
-                )
-            # User chọn tiếp tục - lấy từ database
-            if available_dates:
-                ton_cu_from_db = history_db.get_yesterday_as_ton_cu()
-                if ton_cu_from_db.empty:
-                    # Thử lấy snapshot gần nhất
-                    from datetime import datetime as dt
-                    latest_date = dt.strptime(available_dates[0], '%Y-%m-%d')
-                    ton_cu_from_db = history_db.get_snapshot_for_date(latest_date)
-                _update_status(f"Đã tải {len(ton_cu_from_db)} container từ database làm TON CU")
-        else:
-            # Không có callback, log warning và tiếp tục
-            logging.warning("Thiếu file TON CU, tiếp tục mà không có confirm callback")
-
-    _update_status("Đang tải và làm sạch dữ liệu...")
-    file_dfs = load_all_data(files_to_process, input_dir, report_folder)
-    
-    if ton_cu_from_db is not None and not ton_cu_from_db.empty:
-        file_dfs['ton_cu'] = ton_cu_from_db
-        logging.info(f"Đã sử dụng {len(ton_cu_from_db)} container từ database làm TON CU")
-    
-    _update_progress(30)
-
-    # 3. Kiểm tra chất lượng dữ liệu
-    _update_status("Đang kiểm tra chất lượng dữ liệu...")
-    if not validate_dataframes_structure(file_dfs, REQUIRED_COLUMNS_PER_FILE):
-        raise ValidationError(
-            "Dữ liệu không đủ cấu trúc tối thiểu.",
-            {"missing_files": [k for k, v in file_dfs.items() if v.empty]}
-        )
-    quality_warnings = validate_dataframes_quality(file_dfs, DATA_VALIDATION_RULES)
-    
-    try:
-        history_db = HistoryDatabase(output_dir)
-        dup_results = history_db.check_all_files_duplicate(file_dfs)
-        warnings_found = 0
-        for dup_check in dup_results:
-            if dup_check['warning_level'] == 'warning':
-                _update_status(dup_check['message'])
-                logging.warning(dup_check['message'])
-                warnings_found += 1
-            elif dup_check['warning_level'] == 'info':
-                logging.info(dup_check['message'])
-        if warnings_found > 0:
-            _update_status(f"⚠️ Phát hiện {warnings_found} file có thể bị dùng nhầm!")
-    except Exception as e:
-        logging.debug(f"Could not check file duplicates: {e}")
-    
-    _update_progress(40)
-
-    # 4. Chạy các module phân tích và đối soát
-    _update_status("Đang chạy đối soát chính (Rule Engine)...")
-    main_results = perform_reconciliation(file_dfs, report_folder, run_time)
-    _update_progress(60)
-
-    _update_status("Đang chạy kiểm tra chéo (SourceKey)...")
-    simple_results = perform_simple_reconciliation(file_dfs)
-    _update_progress(70)
-
-    _update_status("Đang phân tích biến động tồn bãi...")
-    inventory_change_results = compare_inventories(file_dfs)
-    operator_analysis_result = analyze_by_operator(file_dfs)
-    _update_progress(75)
-    
-    _update_status("Đang chạy kiểm tra lỗi V5.1...")
-    v51_check_results = run_all_duplicate_checks(file_dfs)
-    _update_progress(80)
-
-    if not main_results:
-        raise ReconciliationError(
-            "Quá trình đối soát chính không thành công.",
-            {"step": "perform_reconciliation", "run_time": str(run_time)}
-        )
-
-    # 5. Tạo Summary và chạy Delta Analysis
-    _update_status("Đang tạo tóm tắt và phân tích Delta...")
-    current_summary_df = create_summary_dataframe(main_results, simple_results, inventory_change_results)
-    
-    # <<< SỬA LỖI: set_index được thực hiện ở đây, chỉ một lần >>>
-    delta_analysis_result = perform_delta_analysis(
-        current_summary_df.set_index('Hang muc'), 
-        config.OUTPUT_DIR, 
-        report_folder.name
-    )
-    _update_progress(90)
-    # 6. Gộp kết quả
-    main_results['v51_checks'] = v51_check_results
-    
-    final_results = {
-        "main_results": main_results, "simple_results": simple_results,
-        "inventory_change_results": inventory_change_results,
-        "operator_analysis_result": operator_analysis_result,
-        "delta_analysis_result": delta_analysis_result,
-        "summary_df": current_summary_df,
-        "quality_warnings": quality_warnings,
-        "report_folder": report_folder,
-        "run_timestamp": run_time
-    }
-
-    # 7. Tạo báo cáo
-    _update_status("Đang tạo các file báo cáo...")
-    create_reports(final_results)
-    
-    # 8. Gửi email và lưu kết quả
-    _update_status("Đang gửi email và lưu kết quả dashboard...")
-    send_report_email(report_folder, current_summary_df)
-    save_results(final_results, output_dir)
-    
-    # 9. Lưu vào history database + Daily Snapshot + Transactions
-    try:
-        history_db = HistoryDatabase(output_dir)
-        history_db.save_run(final_results)
-        
-        df_ton_moi = file_dfs.get('ton_moi', pd.DataFrame())
-        if not df_ton_moi.empty:
-            snapshot_count = history_db.save_daily_snapshot(df_ton_moi, run_time)
-            _update_status(f"Đã lưu snapshot {snapshot_count} container...")
-        
-        df_master_log = main_results.get('master_log', pd.DataFrame())
-        if not df_master_log.empty:
-            trans_count = history_db.save_transactions(df_master_log, run_time)
-            _update_status(f"Đã lưu {trans_count} giao dịch vào lịch sử...")
-        
-        save_cache_metadata(output_dir, get_input_files_hashes(input_dir))
-    except Exception as e:
-        logging.warning(f"Could not save to history database: {e}")
-    
-    _update_progress(100)
-    
-    _update_status("Hoàn tất!")
-    return report_folder
+    from core.rc_integrity import period_for_slot
+    period = {}
+    if period_date is not None:
+        start, end = period_for_slot(period_date, time_slot)
+        period = dict(run_time=end, period_start=start, period_end=end, time_slot=time_slot)
+    elif time_slot is not None:
+        raise ValidationError('Cần ngày đối soát khi chọn ca.')
+    ctx = PipelineContext(input_dir=input_dir, output_dir=output_dir,
+        update_status=update_status, update_progress=update_progress,
+        confirm_missing_ton_cu=confirm_missing_ton_cu, **period)
+    result = ReconciliationPipeline().run(ctx)
+    if result.report_folder is None:
+        raise ReconciliationError("Pipeline completed without report folder")
+    return result.report_folder

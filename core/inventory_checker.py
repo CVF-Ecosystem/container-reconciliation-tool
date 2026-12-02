@@ -6,38 +6,8 @@ from config import Col
 
 
 def categorize_change_source(df_change: pd.DataFrame, all_dfs: Dict[str, pd.DataFrame], direction: str) -> pd.DataFrame:
-    """
-    Phân loại nguồn gốc của biến động (Vào từ đâu? Ra đi đâu?)
-    """
-    if df_change.empty or Col.CONTAINER not in df_change.columns:
-        return df_change
-    
-    df_result = df_change.copy()
-    df_result['NguonGoc'] = 'Không rõ'
-    
-    if direction == 'IN':
-        checks = [
-            ('nhap_tau', 'Tàu Nhập'),
-            ('nhap_shifting', 'Shifting (N-Restow)'),
-            ('gate_in', 'Cổng (Gate In)'),
-        ]
-    else: # OUT
-        checks = [
-            ('xuat_tau', 'Tàu Xuất'),
-            ('xuat_shifting', 'Shifting (X-Restow)'),
-            ('gate_out', 'Cổng (Gate Out)'),
-        ]
-        
-    for key, label in checks:
-        source_df = all_dfs.get(key, pd.DataFrame())
-        if not source_df.empty and Col.CONTAINER in source_df.columns:
-            # Chỉ cập nhật những dòng đang là 'Không rõ' để ưu tiên thứ tự (nếu cần)
-            # Ở đây priority theo thứ tự list `checks`.
-            mask = df_result[Col.CONTAINER].isin(source_df[Col.CONTAINER])
-            # Update rows where NguonGoc is 'Không rõ' AND container is in source
-            df_result.loc[mask & (df_result['NguonGoc'] == 'Không rõ'), 'NguonGoc'] = label
-            
-    return df_result
+    from core.rc_events import link_inventory_change
+    return link_inventory_change(df_change, all_dfs, direction)
 
 def compare_inventories(all_dfs: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
     """

@@ -220,6 +220,14 @@ def extract_date_slot_from_filename(filename: str) -> Optional[DateSlot]:
     return None
 
 
+def is_source_workbook(filename: str) -> bool:
+    """Include recognized legacy files so intake can report the unsupported format."""
+    if filename.startswith('~$'):
+        return False
+    suffix = Path(filename).suffix.lower()
+    return suffix in {'.xlsx', '.xlsm'} or (suffix == '.xls' and identify_file_type(filename) is not None)
+
+
 def group_files_by_date(input_dir: Path) -> Dict[date, Dict[str, str]]:
     """
     Nhóm các file trong thư mục input theo ngày.
@@ -262,7 +270,7 @@ def group_files_by_date(input_dir: Path) -> Dict[date, Dict[str, str]]:
             relative_path: Đường dẫn tương đối (tên subfolder)
             folder_date: Ngày từ tên folder (nếu có)
         """
-        if not filename.endswith(('.xlsx', '.xls', '.csv')):
+        if not is_source_workbook(filename):
             return
         
         full_path = os.path.join(relative_path, filename) if relative_path else filename
@@ -362,7 +370,7 @@ def group_files_by_date_slot(input_dir: Path) -> Dict[DateSlot, Dict[str, str]]:
     
     def process_file(filename: str, relative_path: str = "", folder_slot: Optional[DateSlot] = None):
         """Xử lý một file và thêm vào grouped dict."""
-        if not filename.endswith(('.xlsx', '.xls', '.csv')):
+        if not is_source_workbook(filename):
             return
         
         full_path = os.path.join(relative_path, filename) if relative_path else filename
@@ -940,7 +948,9 @@ def check_slots_already_in_database(
     duplicates = []
     
     try:
-        history_db = HistoryDatabase(output_dir)
+        history_db = HistoryDatabase(output_dir, read_only=True)
+        if not history_db.db_path.is_file():
+            return duplicates
         
         for slot in slots:
             df = history_db.get_snapshot_for_date_slot(slot.date_value, slot.slot)
@@ -1300,393 +1310,85 @@ class BatchProcessor:
             'has_critical_issues': has_critical_issues
         }
 
-    def run_batch(
-        self, 
-        dates: Optional[List[date]] = None,
-        confirm_callback: Optional[Callable[[str], bool]] = None
-    ) -> List[Dict]:
-        """
-        Chạy đối soát cho nhiều ngày liên tục.
-        
-        Args:
-            dates: Danh sách ngày cần xử lý (None = tất cả)
-            confirm_callback: Callback hỏi user khi có vấn đề
-        
-        Returns:
-            List kết quả cho từng ngày
-        """
-        from core_logic import run_full_reconciliation_process
-        from data.data_loader import load_all_data
-        
-        if not self.grouped_files:
-            self.scan_files()
-        
-        dates = dates or self.get_available_dates()
-        if not dates:
-            self.update_status("❌ Không tìm thấy ngày nào để xử lý!")
-            return []
-        
-        # Validate
-        warnings = self.validate(dates)
-        if warnings:
-            msg = "Các cảnh báo:\n" + "\n".join(warnings)
-            self.update_status(f"⚠️ {msg}")
-            if confirm_callback and not confirm_callback(msg + "\n\nBạn có muốn tiếp tục?"):
-                return []
-        
-        total_days = len(dates)
-        self.results = []
-        self._previous_ton_moi = None
-        
-        for idx, current_date in enumerate(dates):
-            progress_base = int((idx / total_days) * 100)
-            self.update_progress(progress_base)
-            
-            self.update_status(f"📅 [{idx+1}/{total_days}] Đang xử lý ngày {current_date.strftime('%d/%m/%Y')}...")
-            
-            try:
-                result = self._process_single_day(current_date, idx == 0)
-                self.results.append(result)
-                
-                # Lưu TON MOI để làm TON CU cho ngày tiếp theo
-                if result.get('success') and result.get('ton_moi_df') is not None:
-                    self._previous_ton_moi = result['ton_moi_df']
-                    self.update_status(f"✅ Ngày {current_date.strftime('%d/%m/%Y')}: Hoàn tất ({len(self._previous_ton_moi)} containers)")
-                else:
-                    self.update_status(f"⚠️ Ngày {current_date.strftime('%d/%m/%Y')}: Có lỗi")
-                    
-            except Exception as e:
-                logging.error(f"Lỗi xử lý ngày {current_date}: {e}")
-                self.results.append({
-                    'date': current_date,
-                    'success': False,
-                    'error': str(e)
-                })
-        
-        self.update_progress(100)
-        self.update_status(f"🎉 Hoàn tất xử lý {total_days} ngày!")
-        
-        return self.results
-    
-    def run_batch_slots(
-        self, 
-        slots: Optional[List[DateSlot]] = None,
-        confirm_callback: Optional[Callable[[str], bool]] = None
-    ) -> List[Dict]:
-        """
-        Chạy đối soát cho nhiều DateSlots liên tục (API mới).
-        
-        Args:
-            slots: Danh sách DateSlot cần xử lý (None = tất cả)
-            confirm_callback: Callback hỏi user khi có vấn đề
-        
-        Returns:
-            List kết quả cho từng slot
-        """
-        from core_logic import run_full_reconciliation_process
-        from data.data_loader import load_all_data
-        
+    def run_batch(self, dates=None, confirm_callback=None) -> List[Dict]:
         if not self.grouped_files_slot:
             self.scan_files()
-        
-        slots = slots or self.get_available_slots()
-        if not slots:
-            self.update_status("❌ Không tìm thấy slot nào để xử lý!")
-            return []
-        
-        total_slots = len(slots)
+        dates = sorted(dates or self.get_available_dates())
+        slots = []
+        for day in dates:
+            available = [slot for slot in self.grouped_files_slot if slot.date_value == day]
+            if any(slot.slot is None for slot in available) and len(available) > 1:
+                raise ValueError(f'{day}: có cả kỳ nguyên ngày và kỳ theo ca; hãy chọn rõ trong Batch Slots.')
+            slots.extend(available or [DateSlot(day, None)])
+        return self.run_batch_slots(slots, confirm_callback)
+
+    def run_batch_slots(self, slots=None, confirm_callback=None) -> List[Dict]:
+        from core.rc_integrity import period_for_slot
+        if not self.grouped_files_slot:
+            self.scan_files()
+        slots = sorted(slots or self.get_available_slots())
         self.results = []
+        previous_end = None
+        previous_review = False
         self._previous_ton_moi = None
-        
-        for idx, current_slot in enumerate(slots):
-            progress_base = int((idx / total_slots) * 100)
-            self.update_progress(progress_base)
-            
-            self.update_status(f"📅 [{idx+1}/{total_slots}] Đang xử lý {current_slot.display_label()}...")
-            
+        failed = False
+        if len(slots) != len(set(slots)):
+            raise ValueError('Trùng kỳ đối soát.')
+        for i, slot in enumerate(slots):
+            self.update_progress(int(i / max(len(slots), 1) * 100))
+            base = {'slot': slot, 'date': slot.date_value}
+            if failed:
+                self.results.append(dict(base, success=False, status='BLOCKED', error='Kỳ trước thất bại; chuỗi đã dừng.'))
+                continue
             try:
-                result = self._process_single_slot(current_slot, idx == 0)
+                start, end = period_for_slot(slot.date_value, slot.slot)
+                files = self.grouped_files_slot.get(slot, {})
+                if previous_end is not None and previous_end != start:
+                    # Explicit source snapshot required to start a new chain across a gap.
+                    if start < previous_end or 'ton_cu' not in files:
+                        raise ValueError('Kỳ chồng lấn hoặc thiếu baseline độc lập sau khoảng trống.')
+                    if confirm_callback is None or not confirm_callback(f'{slot}: chuỗi có khoảng trống; xác nhận TỒN CŨ độc lập?'):
+                        raise ValueError('Chưa xác nhận baseline sau khoảng trống.')
+                    self._previous_ton_moi = None
+                if previous_review and self._previous_ton_moi is not None and 'ton_cu' not in files:
+                    raise ValueError('Kỳ trước cần xác minh; cung cấp TỒN CŨ độc lập cho kỳ tiếp theo.')
+                result = self._process_single_slot(slot, self._previous_ton_moi is None)
                 self.results.append(result)
-                
-                # Lưu TON MOI để làm TON CU cho slot tiếp theo
-                if result.get('success') and result.get('ton_moi_df') is not None:
-                    self._previous_ton_moi = result['ton_moi_df']
-                    self.update_status(f"✅ {current_slot.display_label()}: Hoàn tất ({len(self._previous_ton_moi)} containers)")
+                if not result.get('success'):
+                    failed = True
+                    self._previous_ton_moi = None
                 else:
-                    self.update_status(f"⚠️ {current_slot.display_label()}: Có lỗi")
-                    
-            except Exception as e:
-                logging.error(f"Lỗi xử lý slot {current_slot}: {e}")
-                self.results.append({
-                    'slot': current_slot,
-                    'date': current_slot.date_value,
-                    'success': False,
-                    'error': str(e)
-                })
-        
+                    self._previous_ton_moi = result['ton_moi_df'].copy()
+                    previous_end = end
+                    previous_review = result.get('data_status') == 'REVIEW_REQUIRED'
+            except Exception as exc:
+                logging.exception('Batch period failed: %s', slot)
+                self.results.append(dict(base, success=False, status='FAILED', error=str(exc)))
+                self._previous_ton_moi = None
+                failed = True
         self.update_progress(100)
-        self.update_status(f"🎉 Hoàn tất xử lý {total_slots} slots!")
-        
+        self.update_status(f'Đã xử lý batch: {sum(bool(r.get("success")) for r in self.results)}/{len(slots)} kỳ thành công.')
         return self.results
 
     
     def _process_single_day(self, target_date: date, is_first_day: bool) -> Dict:
-        """
-        Xử lý một ngày duy nhất.
-        
-        Args:
-            target_date: Ngày cần xử lý
-            is_first_day: True nếu là ngày đầu tiên trong chuỗi
-        
-        Returns:
-            Dictionary kết quả
-        """
-        from data.data_loader import load_all_data
-        from core.reconciliation_engine import perform_reconciliation
-        from core.advanced_checker import perform_simple_reconciliation
-        from core.inventory_checker import compare_inventories
-        from reports.operator_analyzer import analyze_by_operator
-        from reports.report_generator import create_reports
-        from utils.history_db import HistoryDatabase
-        from core_logic import create_summary_dataframe, save_results
-        
-        files_for_date = self.grouped_files.get(target_date, {})
-        date_label = target_date.strftime('%d/%m/%Y')
-        
-        if 'ton_moi' not in files_for_date:
-            return {
-                'date': target_date,
-                'success': False,
-                'error': 'Thiếu file TON MOI'
-            }
-        
-        # V5.0: Detailed progress messages
-        self.update_status(f"📁 {date_label}: Tạo thư mục báo cáo...")
-        
-        # Tạo thư mục output cho ngày này - V5.1.5: Format ngắn gọn
-        time_part = datetime.now().strftime("%Hh%M")
-        date_part = target_date.strftime("N%d.%m.%Y")
-        report_folder = self.output_dir / f"Report_{date_part}_{time_part}"
-        report_folder.mkdir(parents=True, exist_ok=True)
-        
-        run_time = datetime.combine(target_date, datetime.min.time())
-        
-        # V5.0: Step 1 - Load data
-        self.update_status(f"📂 {date_label}: Đang tải {len(files_for_date)} files...")
-        file_dfs = load_all_data(files_for_date, self.input_dir, report_folder)
-        
-        # Xử lý TON CU: dùng của ngày trước nếu có
-        if not is_first_day and self._previous_ton_moi is not None:
-            # TON CU = TON MOI của ngày trước
-            file_dfs['ton_cu'] = self._previous_ton_moi.copy()
-            self.update_status(f"🔗 {date_label}: Dùng TON MOI ngày trước làm TON CU ({len(self._previous_ton_moi)} conts)")
-        elif 'ton_cu' not in file_dfs or file_dfs.get('ton_cu', pd.DataFrame()).empty:
-            # Thử tải từ database
-            try:
-                history_db = HistoryDatabase(self.output_dir)
-                ton_cu_from_db = history_db.get_yesterday_as_ton_cu()
-                if not ton_cu_from_db.empty:
-                    file_dfs['ton_cu'] = ton_cu_from_db
-                    self.update_status(f"💾 {date_label}: Tải TON CU từ database ({len(ton_cu_from_db)} conts)")
-            except Exception as e:
-                logging.warning(f"Không thể tải TON CU từ database: {e}")
-        
-        # V5.0: Step 2 - Run reconciliation
-        self.update_status(f"⚙️ {date_label}: Đang chạy đối soát...")
-        main_results = perform_reconciliation(file_dfs, report_folder, run_time)
-        
-        self.update_status(f"🔍 {date_label}: Kiểm tra SourceKey...")
-        simple_results = perform_simple_reconciliation(file_dfs)
-        
-        self.update_status(f"📊 {date_label}: Phân tích biến động...")
-        inventory_change_results = compare_inventories(file_dfs)
-        operator_analysis_result = analyze_by_operator(file_dfs)
-        
-        # V5.0: Step 3 - Create summary
-        self.update_status(f"📋 {date_label}: Tạo báo cáo tổng hợp...")
-        summary_df = create_summary_dataframe(main_results, simple_results, inventory_change_results)
-        
-        # Chạy Delta Analysis (so sánh với lần chạy trước)
-        try:
-            from core.delta_checker import perform_delta_analysis
-            delta_analysis_result = perform_delta_analysis(
-                summary_df.set_index('Hang muc'), 
-                self.output_dir, 
-                report_folder.name
-            )
-        except Exception as e:
-            logging.warning(f"Could not perform delta analysis: {e}")
-            delta_analysis_result = {}
-        
-        # Gộp kết quả
-        final_results = {
-            "main_results": main_results,
-            "simple_results": simple_results,
-            "inventory_change_results": inventory_change_results,
-            "operator_analysis_result": operator_analysis_result,
-            "delta_analysis_result": delta_analysis_result,
-            "summary_df": summary_df,
-            "quality_warnings": [],
-            "report_folder": report_folder,
-            "run_timestamp": run_time
-        }
-        
-        # V5.0: Step 4 - Create reports
-        self.update_status(f"📝 {date_label}: Tạo file báo cáo Excel...")
-        create_reports(final_results)
-        save_results(final_results, self.output_dir)
-        
-        # V5.0: Step 5 - Save to history
-        self.update_status(f"💾 {date_label}: Lưu vào database...")
-        try:
-            history_db = HistoryDatabase(self.output_dir)
-            history_db.save_run(final_results)
-            
-            df_ton_moi = file_dfs.get('ton_moi', pd.DataFrame())
-            if not df_ton_moi.empty:
-                history_db.save_daily_snapshot(df_ton_moi, run_time)
-        except Exception as e:
-            logging.warning(f"Không thể lưu vào history: {e}")
-        
-        return {
-            'date': target_date,
-            'success': True,
-            'report_folder': report_folder,
-            'summary_df': summary_df,
-            'ton_moi_df': file_dfs.get('ton_moi'),
-            'ton_cu_count': len(file_dfs.get('ton_cu', pd.DataFrame())),
-            'ton_moi_count': len(file_dfs.get('ton_moi', pd.DataFrame()))
-        }
+        return self._process_single_slot(DateSlot(target_date, None), is_first_day)
     
     def _process_single_slot(self, target_slot: DateSlot, is_first_slot: bool) -> Dict:
-        """
-        Xử lý một DateSlot duy nhất (API mới hỗ trợ time slots).
-        
-        Args:
-            target_slot: DateSlot cần xử lý
-            is_first_slot: True nếu là slot đầu tiên trong chuỗi
-        
-        Returns:
-            Dictionary kết quả
-        """
-        from data.data_loader import load_all_data
-        from core.reconciliation_engine import perform_reconciliation
-        from core.advanced_checker import perform_simple_reconciliation
-        from core.inventory_checker import compare_inventories
-        from reports.operator_analyzer import analyze_by_operator
-        from reports.report_generator import create_reports
-        from utils.history_db import HistoryDatabase
-        from core_logic import create_summary_dataframe, save_results
-        
-        files_for_slot = self.grouped_files_slot.get(target_slot, {})
-        slot_label = target_slot.display_label()
-        
-        if 'ton_moi' not in files_for_slot:
-            return {
-                'slot': target_slot,
-                'date': target_slot.date_value,
-                'success': False,
-                'error': 'Thiếu file TON MOI'
-            }
-        
-        self.update_status(f"📁 {slot_label}: Tạo thư mục báo cáo...")
-        
-        # Tạo thư mục output cho slot này
-        time_part = datetime.now().strftime("%Hh%M")
-        date_part = target_slot.date_value.strftime("N%d.%m.%Y")
-        slot_suffix = f"_{target_slot.slot}" if target_slot.slot else ""
-        report_folder = self.output_dir / f"Report_{date_part}{slot_suffix}_{time_part}"
-        report_folder.mkdir(parents=True, exist_ok=True)
-        
-        run_time = datetime.combine(target_slot.date_value, datetime.min.time())
-        
-        # Load data
-        # V5.2.1: Đếm số files thực (không tính duplicate_warnings)
-        actual_file_count = len([k for k in files_for_slot.keys() if k != 'duplicate_warnings'])
-        self.update_status(f"📂 {slot_label}: Đang tải {actual_file_count} files...")
-        file_dfs = load_all_data(files_for_slot, self.input_dir, report_folder)
-        
-        # Xử lý TON CU: dùng TON MOI của slot trước nếu có
-        if not is_first_slot and self._previous_ton_moi is not None:
-            file_dfs['ton_cu'] = self._previous_ton_moi.copy()
-            self.update_status(f"🔗 {slot_label}: Dùng TON MOI slot trước làm TON CU ({len(self._previous_ton_moi)} conts)")
-        elif 'ton_cu' not in file_dfs or file_dfs.get('ton_cu', pd.DataFrame()).empty:
-            try:
-                history_db = HistoryDatabase(self.output_dir)
-                ton_cu_from_db = history_db.get_previous_slot_as_ton_cu(target_slot.date_value, target_slot.slot)
-                if not ton_cu_from_db.empty:
-                    file_dfs['ton_cu'] = ton_cu_from_db
-                    self.update_status(f"💾 {slot_label}: Tải TON CU từ database ({len(ton_cu_from_db)} conts)")
-            except Exception as e:
-                logging.warning(f"Không thể tải TON CU từ database: {e}")
-        
-        # Run reconciliation
-        self.update_status(f"⚙️ {slot_label}: Đang chạy đối soát...")
-        main_results = perform_reconciliation(file_dfs, report_folder, run_time)
-        
-        self.update_status(f"🔍 {slot_label}: Kiểm tra SourceKey...")
-        simple_results = perform_simple_reconciliation(file_dfs)
-        
-        self.update_status(f"📊 {slot_label}: Phân tích biến động...")
-        inventory_change_results = compare_inventories(file_dfs)
-        operator_analysis_result = analyze_by_operator(file_dfs)
-        
-        # Create summary
-        self.update_status(f"📋 {slot_label}: Tạo báo cáo tổng hợp...")
-        summary_df = create_summary_dataframe(main_results, simple_results, inventory_change_results)
-        
-        # Delta Analysis
-        try:
-            from core.delta_checker import perform_delta_analysis
-            delta_analysis_result = perform_delta_analysis(
-                summary_df.set_index('Hang muc'), 
-                self.output_dir, 
-                report_folder.name
-            )
-        except Exception as e:
-            logging.warning(f"Could not perform delta analysis: {e}")
-            delta_analysis_result = {}
-        
-        final_results = {
-            "main_results": main_results,
-            "simple_results": simple_results,
-            "inventory_change_results": inventory_change_results,
-            "operator_analysis_result": operator_analysis_result,
-            "delta_analysis_result": delta_analysis_result,
-            "summary_df": summary_df,
-            "quality_warnings": [],
-            "report_folder": report_folder,
-            "run_timestamp": run_time,
-            "time_slot": target_slot.slot  # V5.1: Thêm time_slot
-        }
-        
-        # Create reports
-        self.update_status(f"📝 {slot_label}: Tạo file báo cáo Excel...")
-        create_reports(final_results)
-        save_results(final_results, self.output_dir)
-        
-        # Save to history with time_slot
-        self.update_status(f"💾 {slot_label}: Lưu vào database...")
-        try:
-            history_db = HistoryDatabase(self.output_dir)
-            history_db.save_run(final_results)
-            
-            df_ton_moi = file_dfs.get('ton_moi', pd.DataFrame())
-            if not df_ton_moi.empty:
-                history_db.save_daily_snapshot_with_slot(df_ton_moi, run_time, target_slot.slot)
-        except Exception as e:
-            logging.warning(f"Không thể lưu vào history: {e}")
-        
-        return {
-            'slot': target_slot,
-            'date': target_slot.date_value,
-            'success': True,
-            'report_folder': report_folder,
-            'summary_df': summary_df,
-            'ton_moi_df': file_dfs.get('ton_moi'),
-            'ton_cu_count': len(file_dfs.get('ton_cu', pd.DataFrame())),
-            'ton_moi_count': len(file_dfs.get('ton_moi', pd.DataFrame()))
-        }
+        from core.pipeline import PipelineContext, ReconciliationPipeline
+        from core.rc_integrity import period_for_slot
+        start, end = period_for_slot(target_slot.date_value, target_slot.slot)
+        files = self.grouped_files_slot.get(target_slot, {})
+        ctx = PipelineContext(input_dir=self.input_dir, output_dir=self.output_dir,
+            selected_files=dict(files), run_time=end, period_start=start, period_end=end,
+            time_slot=target_slot.slot, opening_snapshot=None if is_first_slot else self._previous_ton_moi,
+            update_status=self.update_status)
+        ctx = ReconciliationPipeline().run(ctx)
+        from core.rc_manifest import data_status
+        return {'slot': target_slot, 'date': target_slot.date_value, 'success': True,
+            'status': 'SUCCESS', 'data_status': data_status(ctx), 'report_folder': ctx.report_folder, 'summary_df': ctx.current_summary_df,
+            'ton_moi_df': ctx.file_dfs['ton_moi'], 'ton_cu_count': len(ctx.file_dfs['ton_cu']),
+            'ton_moi_count': len(ctx.file_dfs['ton_moi'])}
     
     def get_batch_summary(self) -> pd.DataFrame:
         """Tạo bảng tóm tắt kết quả batch."""

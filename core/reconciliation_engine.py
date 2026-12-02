@@ -151,7 +151,7 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
 
     df_all_moves_sorted = df_all_moves.sort_values(by=[Col.CONTAINER, Col.TRANSACTION_TIME, Col.MOVE_TYPE], ascending=[True, False, False])
     
-    timeline_cols = [Col.CONTAINER, Col.TRANSACTION_TIME, Col.MOVE_TYPE, Col.SOURCE_FILE, Col.FE, Col.PHUONG_AN]
+    timeline_cols = [Col.CONTAINER, Col.TRANSACTION_TIME, Col.MOVE_TYPE, Col.SOURCE_FILE, Col.FE, Col.PHUONG_AN, Col.SOURCE_KEY, "IsOpeningSnapshot", "SourceSheet", "SourceRow", "SourceSHA256"]
     existing_timeline_cols = [col for col in timeline_cols if col in df_all_moves_sorted.columns]
     df_timeline = df_all_moves_sorted[existing_timeline_cols]
 
@@ -173,6 +173,12 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
     df_khop_thucte = df_ton_moi[df_ton_moi[Col.CONTAINER].isin(cont_khop)]
     df_khop_details = pd.merge(df_khop_lythuyet, df_khop_thucte, on=Col.CONTAINER, how='left', suffixes=('_lythuyet', '_thucte'))
     mismatch_mask = _find_mismatched_rows(df_khop_details)
+    op_lt, op_tt = f'{Col.OPERATOR}_lythuyet', f'{Col.OPERATOR}_thucte'
+    operator_mismatch = pd.DataFrame()
+    if op_lt in df_khop_details and op_tt in df_khop_details:
+        a = df_khop_details[op_lt].astype('string').fillna('').str.strip().str.upper()
+        b = df_khop_details[op_tt].astype('string').fillna('').str.strip().str.upper()
+        operator_mismatch = df_khop_details[a.ne(b)].copy()
     df_khop_sai_info = df_khop_details[mismatch_mask].copy()
     df_ton_chuan = df_khop_details[~mismatch_mask].copy()
     
@@ -263,17 +269,17 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
             
             if Col.FE in df_out_check.columns and Col.FE in df_in_check.columns:
                 # Lấy F/E từ Gate OUT (lúc ra) và Gate IN (lúc vào lại)
-                df_out_fe = df_out_check.drop_duplicates(subset=[Col.CONTAINER], keep='last')[[Col.CONTAINER, Col.FE, Col.PHUONG_AN]]
-                df_in_fe = df_in_check.drop_duplicates(subset=[Col.CONTAINER], keep='last')[[Col.CONTAINER, Col.FE, Col.PHUONG_AN]]
+                df_out_fe = df_out_check.sort_values(Col.TRANSACTION_TIME).drop_duplicates(subset=[Col.CONTAINER], keep='last')[[Col.CONTAINER, Col.FE, Col.PHUONG_AN, Col.TRANSACTION_TIME]]
+                df_in_fe = df_in_check.sort_values(Col.TRANSACTION_TIME).drop_duplicates(subset=[Col.CONTAINER], keep='last')[[Col.CONTAINER, Col.FE, Col.PHUONG_AN, Col.TRANSACTION_TIME]]
                 
-                df_out_fe.columns = [Col.CONTAINER, 'F/E_OUT', 'PhuongAn_OUT']
-                df_in_fe.columns = [Col.CONTAINER, 'F/E_NOW', 'PhuongAn_IN']
+                df_out_fe.columns = [Col.CONTAINER, 'F/E_OUT', 'PhuongAn_OUT', 'Time_OUT']
+                df_in_fe.columns = [Col.CONTAINER, 'F/E_NOW', 'PhuongAn_IN', 'Time_IN']
                 
                 df_cfs_compare = pd.merge(df_out_fe, df_in_fe, on=Col.CONTAINER, how='inner')
                 
                 if not df_cfs_compare.empty:
                     # F/E thay đổi = CFS hợp lệ (Đóng hàng E→F, Rút hàng F→E)
-                    df_cfs_compare['FE_Changed'] = df_cfs_compare['F/E_OUT'].astype(str) != df_cfs_compare['F/E_NOW'].astype(str)
+                    df_cfs_compare['FE_Changed'] = (df_cfs_compare['F/E_OUT'].isin(['F', 'E']) & df_cfs_compare['F/E_NOW'].isin(['F', 'E']) & (df_cfs_compare['F/E_OUT'] != df_cfs_compare['F/E_NOW']) & (df_cfs_compare['Time_OUT'] < df_cfs_compare['Time_IN']))
                     
                     df_cfs_valid = df_cfs_compare[df_cfs_compare['FE_Changed']].copy()
                     
@@ -293,7 +299,8 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
                         df_bien_dong_fe = pd.merge(df_bien_dong_fe, df_cfs_info, on=Col.CONTAINER, how='left')
                         
                         # Loại bỏ container CFS khỏi "tồn chưa có lệnh"
-                        df_chenh_lech_duong = df_chenh_lech_duong_raw[~df_chenh_lech_duong_raw[Col.CONTAINER].isin(cont_cfs_set)].copy()
+                        # CFS candidate is an annotation, not proof of an explained surplus.
+                        df_chenh_lech_duong = df_chenh_lech_duong_raw.copy()
                         
                         logging.info(f"  -> V5.1.1: {len(df_bien_dong_fe)} container CFS (Đóng/Rút hàng - đổi F/E) được tách riêng")
     
@@ -317,8 +324,9 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
         # Kiểm tra từng container "thiếu" có chứng từ xuất không
         cont_chenh_lech_am = set(df_chenh_lech_am[Col.CONTAINER])
         
-        cont_da_xu_ly = cont_chenh_lech_am.intersection(set_da_xuat)  # Có xuất = OK
-        cont_nhap_khong_xuat = cont_chenh_lech_am.difference(set_da_xuat)  # Không có xuất = Cảnh báo
+        cont_da_xu_ly = set()  # OUT before latest IN cannot explain missing stock.
+        # Keep every theoretical-but-missing container unresolved.  # Có xuất = OK
+        cont_nhap_khong_xuat = cont_chenh_lech_am  # Không có xuất = Cảnh báo
         
         # Tạo DataFrame kết quả
         if cont_da_xu_ly:
@@ -340,17 +348,23 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
     for out_key in ['xuat_tau', 'xuat_shifting']:
         df_out = file_dfs.get(out_key, pd.DataFrame())
         if not df_out.empty and Col.CONTAINER in df_out.columns:
-            van_ton_via_tau = set(df_out[Col.CONTAINER]).intersection(set_ton_moi)
+            last_ship_out = df_final_state[(df_final_state[Col.SOURCE_KEY] == out_key) & (df_final_state[Col.MOVE_TYPE] == 'OUT')]
+            van_ton_via_tau = set(last_ship_out[Col.CONTAINER]).intersection(set_ton_moi)
             if van_ton_via_tau:
-                df_temp = df_out[df_out[Col.CONTAINER].isin(van_ton_via_tau)].copy()
+                df_temp = last_ship_out[last_ship_out[Col.CONTAINER].isin(van_ton_via_tau)].copy()
                 df_temp['LyDo'] = f'XUẤT TÀU ({out_key}) NHƯNG VẪN TỒN - LỖI NGHIÊM TRỌNG'
                 df_xuat_tau_van_ton = pd.concat([df_xuat_tau_van_ton, df_temp], ignore_index=True)
     
     if not df_xuat_tau_van_ton.empty:
         logging.error(f"  -> 🔴 {len(df_xuat_tau_van_ton)} container XUẤT TÀU nhưng vẫn tồn - LỖI NGHIÊM TRỌNG!")
 
+    # Hide the ordering sentinel from exported event-time observations.
+    df_all_moves_sorted = df_all_moves_sorted.copy()
+    df_all_moves_sorted.loc[df_all_moves_sorted[Col.SOURCE_KEY].eq('ton_cu'), Col.TRANSACTION_TIME] = pd.NaT
+    df_timeline = df_all_moves_sorted[existing_timeline_cols].copy()
     return {
         "ton_chuan": df_ton_chuan,
+        "operator_mismatch": operator_mismatch,
         "sai_thong_tin": df_sai_thong_tin_thuc,
         "dao_chuyen_noi_bai": df_dao_chuyen_noi_bai,
         "chenh_lech_am": df_chenh_lech_am,
@@ -366,7 +380,8 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
         "duplicate_check_results": duplicate_check_results,
         "duplicate_summary": duplicate_summary,
         "counts": {
-            "khop_chuan": len(df_ton_chuan), 
+            "khop_chuan": len(df_ton_chuan),
+            "operator_mismatch": len(operator_mismatch),
             "sai_thong_tin": len(df_sai_thong_tin_thuc),
             "dao_chuyen_noi_bai": len(df_dao_chuyen_noi_bai),
             "chenh_lech_am": len(cont_thieu), 

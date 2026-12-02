@@ -207,7 +207,7 @@ class SettingsDialog(ttkb.Toplevel):
             ttkb.Label(grid_frame, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=5)
             entry = ttkb.Entry(grid_frame, textvariable=var)
             if t("gui_settings_smtp_pass") in label:
-                entry.config(show="*")
+                entry.config(show="*", state='disabled')
             entry.grid(row=i, column=1, sticky="ew", pady=3)
         
         # Save button
@@ -219,12 +219,12 @@ class SettingsDialog(ttkb.Toplevel):
             self.config.read(self.config_path)
             self.schedule_enabled_var.set(self.config.getboolean('Schedule', 'enabled', fallback=False))
             self.schedule_time_var.set(self.config.get('Schedule', 'run_time', fallback='08:00'))
-            self.email_enabled_var.set(self.config.getboolean('Email', 'enabled', fallback=False))
+            self.email_enabled_var.set(False)
             self.recipient_email_var.set(self.config.get('Email', 'recipients', fallback=''))
             self.smtp_server_var.set(self.config.get('Email', 'smtp_server', fallback='smtp.gmail.com'))
             self.smtp_port_var.set(self.config.get('Email', 'smtp_port', fallback='587'))
             self.smtp_user_var.set(self.config.get('Email', 'smtp_user', fallback=''))
-            self.smtp_pass_var.set(self.config.get('Email', 'smtp_password', fallback=''))
+            self.smtp_pass_var.set('')  # RC2: never read stored plaintext
 
     def save_settings(self):
         # Load existing config to preserve Appearance settings
@@ -236,12 +236,12 @@ class SettingsDialog(ttkb.Toplevel):
             'run_time': self.schedule_time_var.get()
         }
         self.config['Email'] = {
-            'enabled': str(self.email_enabled_var.get()),
+            'enabled': 'False',  # RC2: automatic email disabled
             'recipients': self.recipient_email_var.get(),
             'smtp_server': self.smtp_server_var.get(),
             'smtp_port': self.smtp_port_var.get(),
             'smtp_user': self.smtp_user_var.get(),
-            'smtp_password': self.smtp_pass_var.get()
+            'smtp_password': ''  # RC2: do not persist SMTP secret
         }
         
         with open(self.config_path, 'w', encoding='utf-8') as configfile:

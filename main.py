@@ -31,18 +31,18 @@ def setup_initial_directories():
             return False
     return True
 def main():
-    """Chạy chương trình ở chế độ dòng lệnh (backend)."""
-    logging.info("Bắt đầu chạy quy trình xử lý backend...")
+    import argparse
+    parser = argparse.ArgumentParser(description='Container Reconciliation RC2')
+    parser.add_argument('--date', type=lambda value: datetime.strptime(value, '%Y-%m-%d').date(), help='Ngày kết thúc kỳ, YYYY-MM-DD')
+    parser.add_argument('--slot', choices=['8H', '15H'], help='Ca kết thúc; bỏ trống = kỳ nguyên ngày')
+    args = parser.parse_args()
     try:
-        # <<< SỬA LỖI: Hàm này trả về đối tượng Path, không phải dictionary >>>
-        # Chạy toàn bộ logic và nhận về đường dẫn thư mục báo cáo
-        report_folder = run_full_reconciliation_process(config.INPUT_DIR, config.OUTPUT_DIR)
-        
-        logging.info(f"HOÀN TẤT! Đã xử lý và lưu kết quả thành công. Báo cáo tại: {report_folder}")
-    except (ValueError, RuntimeError) as e:
-        logging.error(f"Chương trình đã dừng do lỗi: {e}")
-    except Exception as e:
-        logging.error("Đã xảy ra lỗi không mong muốn!", exc_info=True)
+        report = run_full_reconciliation_process(config.INPUT_DIR, config.OUTPUT_DIR, period_date=args.date, time_slot=args.slot)
+        logging.info('Hoàn tất xử lý. Kiểm tra data_status trong manifest: %s', report)
+        return 0
+    except Exception:
+        logging.exception('Đối soát thất bại hoặc chưa hoàn tất.')
+        return 1
 
 if __name__ == "__main__":
     log_folder = Path("logs")
@@ -75,4 +75,4 @@ if __name__ == "__main__":
     if not setup_initial_directories():
         sys.exit(1)
 
-    main()
+    sys.exit(main())

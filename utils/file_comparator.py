@@ -256,7 +256,7 @@ class FileComparator:
         r = self.comparison_result
         s = r['summary']
         
-        with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+        with pd.ExcelWriter(output_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             # Sheet 1: Summary
             summary_data = {
                 'Chỉ số': [
