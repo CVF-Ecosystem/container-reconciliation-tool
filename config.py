@@ -6,7 +6,7 @@ import configparser
 from pathlib import Path
 
 # --- APP INFO ---
-APP_VERSION = "1.0"
+APP_VERSION = "1.1.0-rc.2"
 APP_YEAR = "2026"
 APP_COPYRIGHT = "@2026"
 
@@ -187,7 +187,7 @@ if ini_path.exists():
 
 # Password: ưu tiên env var, KHÔNG đọc từ INI file để tránh lưu plaintext
 _email_password_from_ini = email_config.get("sender_password", "")
-_email_password = os.getenv("APP_EMAIL_PASSWORD") or _email_password_from_ini
+_email_password = os.getenv("APP_EMAIL_PASSWORD", "")
 if _email_password_from_ini and not os.getenv("APP_EMAIL_PASSWORD"):
     logging.warning(
         "[SECURITY] Email password found in gui_settings.ini (plaintext). "
@@ -195,11 +195,11 @@ if _email_password_from_ini and not os.getenv("APP_EMAIL_PASSWORD"):
     )
 
 EMAIL_SETTINGS = {
-    "enabled": email_config.get("enabled", "False") == "True",
+    "enabled": False,  # RC2: automatic SMTP disabled
     "smtp_server": email_config.get("smtp_server", "smtp.gmail.com"),
     "smtp_port": int(email_config.get("smtp_port", "587")),
     "sender_email": os.getenv("APP_EMAIL_USER") or email_config.get("sender_email", "your_email@gmail.com"),
-    "sender_password": _email_password or "your_app_password",
+    "sender_password": _email_password,
     "recipients": email_config.get("recipients", "recipient1@example.com").split(",") if "recipients" in email_config else ["recipient1@example.com"],
     "subject_prefix": "[BÁO CÁO ĐỐI SOÁT TỰ ĐỘNG]"
 }

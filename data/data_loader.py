@@ -1,276 +1,408 @@
-# File: data_loader.py — @2026 v1.0
-import time
-import pandas as pd
-from pathlib import Path
+"""RC2: strict Excel intake, row provenance, lossless combined-file partition."""
 import logging
+import time
+from contextlib import closing
+from pathlib import Path
 from typing import Dict, Optional
-from config import Col
-from utils.exceptions import DataLoadError, ValidationError, MissingColumnError
-from data.data_transformer import (
-    clean_column_names,
-    standardize_datetime_columns,
-    assign_transaction_time,
-    apply_business_rules,
-    normalize_vietnamese_text
-)
+import pandas as pd
+from unidecode import unidecode
+from config import Col, TIME_PRIORITY_COLS
+from utils.rc_excel import write_text_excel
+import hashlib
+from openpyxl import load_workbook
+from openpyxl.styles.numbers import is_datetime
+from datetime import datetime
+from utils.exceptions import DataLoadError, InvalidContainerError, ValidationError
+from utils.validators import validate_container_id
+from data.data_transformer import (clean_column_names, standardize_datetime_columns,
+                                   assign_transaction_time, apply_business_rules,
+                                   normalize_vietnamese_text)
+
+_PROVENANCE_COLUMNS = [Col.SOURCE_FILE, "SourceSHA256", "SourceSheet", "SourceRow"]
+_COMBINED_OUTPUTS = {
+    "gate_combined": ("gate_in", "gate_out"),
+    "shifting_combined": ("nhap_shifting", "xuat_shifting"),
+    "nhapxuat_combined": ("nhap_tau", "xuat_tau"),
+}
 
 
 def ultimate_clean_series(series: pd.Series) -> pd.Series:
+    # Keep the original public helper's return-index behavior for existing consumers.
     if not isinstance(series, pd.Series):
-        raise TypeError("Đầu vào phải là một pandas Series.")
+        raise TypeError('Đầu vào phải là một pandas Series.')
     s = (series.dropna().astype(str).str.replace(r'\.0$', '', regex=True)
          .str.strip().str.upper().str.replace(r'[^A-Z0-9]', '', regex=True))
-    s.replace('', pd.NA, inplace=True)
-    return s
+    return s.replace('', pd.NA)
 
-def load_and_transform_one_file(file_path: Path, file_name: str, file_key: str, cleaned_files_dir: Path, max_retries: int = 3) -> pd.DataFrame:
+
+def _source_entry(file_name):
+    return {"file": file_name, "sha256": None, "status": "unprocessed", "complete": False, "sheets": []}
+
+
+def initialize_source_accounting(source_accounting, files_config):
+    if source_accounting is not None:
+        for key, value in files_config.items():
+            if key not in ('duplicate_warnings', 'conflict_warnings'):
+                name = str(value[0]) if isinstance(value, list) and len(value) == 1 else str(value)
+                source_accounting.setdefault(key, _source_entry(name))
+
+
+def _observe_row(sheet, row, status, reason=None):
+    sheet["rows"].append({"row": row, "status": status, "reason": reason})
+    sheet["counts"]["physical"] += 1
+    sheet["counts"][status] += 1
+
+
+def record_source_rows(source_accounting, frame, status, reason=None):
+    """Classify previously enumerated rows by physical identity."""
+    columns = _PROVENANCE_COLUMNS
+    if not source_accounting or not set(columns).issubset(frame) or frame.empty:
+        return
+    entries = {(entry["file"], entry["sha256"]): entry for entry in source_accounting.values()}
+    for (file_name, digest, sheet_name), group in frame.groupby(columns[:-1], sort=False):
+        entry = entries.get((file_name, digest))
+        if entry is None:
+            continue
+        sheet = next((item for item in entry["sheets"] if item["sheet"] == sheet_name), None)
+        if sheet is None:
+            continue
+        selected = set(group["SourceRow"])
+        for row in sheet["rows"]:
+            if row["row"] not in selected or row["status"] != "unprocessed":
+                continue
+            if status == "warning":
+                row["warning"] = reason
+                continue
+            sheet["counts"]["unprocessed"] -= 1
+            sheet["counts"][status] += 1
+            row.update(status=status, reason=reason)
+
+
+def finalize_source_accounting(source_accounting, frames):
+    """Validate a one-to-one join before marking any enumerated row accepted."""
+    if not source_accounting:
+        return
+    def fail(role, reason, message):
+        source_accounting[role].update(status="error", error=reason)
+        raise _input_error(f'{role}: {message}', reason)
+
+    for role, entry in source_accounting.items():
+        if entry["status"] != "read" or not entry["complete"]:
+            fail(role, "INCOMPLETE_SOURCE", "chưa đọc hết nguồn.")
+        seen = set()
+        expected = {
+            (entry["file"], entry["sha256"], sheet["sheet"], row["row"])
+            for sheet in entry["sheets"]
+            for row in sheet["rows"]
+            if row["status"] == "unprocessed"
+        }
+        outputs = _COMBINED_OUTPUTS.get(role, (role,))
+        for output in outputs:
+            frame = frames.get(output)
+            if frame is None or frame.empty:
+                continue
+            if not set(_PROVENANCE_COLUMNS).issubset(frame) or frame[_PROVENANCE_COLUMNS].isna().any().any():
+                fail(role, "INCOMPLETE_PROVENANCE", "mất thông tin dòng nguồn trong khi kiểm tra.")
+            for identity in frame[_PROVENANCE_COLUMNS].itertuples(index=False, name=None):
+                if identity not in expected:
+                    fail(role, "UNKNOWN_PHYSICAL_SOURCE_ROW", f"không tìm thấy dòng nguồn {identity}.")
+                if identity in seen:
+                    fail(role, "DUPLICATE_PHYSICAL_SOURCE_ROW", f"dòng nguồn được dùng hai lần {identity}.")
+                seen.add(identity)
+        if seen != expected:
+            fail(role, "UNACCOUNTED_SOURCE_ROWS", f"thiếu {len(expected - seen)} dòng nguồn trong kết quả kiểm tra.")
+
+    for role, entry in source_accounting.items():
+        for output in _COMBINED_OUTPUTS.get(role, (role,)):
+            frame = frames.get(output)
+            if frame is not None:
+                record_source_rows(source_accounting, frame, "accepted")
+        entry["status"] = "validated"
+
+
+def _input_error(message, reason):
+    return ValidationError(message, {"source_reason": reason})
+
+
+def _read_source_workbook(path, sheet_names=None, *, source_entry=None):
+    """Select one data-bearing sheet by default. Multiple tabs require explicit selection.
+
+    A profile may pass several sheet names with identical headers. Never guess whether
+    a second sheet is extra records or a duplicate extract. Inspect real headers before
+    pandas can mangle duplicate labels. Preserve physical row and sheet provenance.
     """
-    Load and transform one Excel file with retry mechanism.
-    
-    V5.0: Added retry logic for file loading failures.
-    """
-    logging.info(f"Đang xử lý file: {file_name} (key: {file_key})...")
-    
-    last_error = None
-    
+    h = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    fingerprint = h.hexdigest()
+    if source_entry is not None:
+        source_entry["sha256"] = fingerprint
+    with closing(load_workbook(path, read_only=True, data_only=True)) as book, \
+            closing(load_workbook(path, read_only=True, data_only=False)) as formulas:
+        active = []
+        for ws in formulas.worksheets:
+            if any(any(cell is not None and str(cell).strip() for cell in row)
+                   for row in ws.iter_rows(values_only=True)):
+                active.append(ws.title)
+        if sheet_names is None:
+            if len(active) != 1:
+                raise _input_error(f'{path.name}: cần chọn sheet dữ liệu rõ ràng: {active}', "AMBIGUOUS_OR_NO_SHEET")
+            sheet_names = active
+        if not sheet_names or len(set(sheet_names)) != len(sheet_names) or not set(sheet_names).issubset(active):
+            raise _input_error(f'{path.name}: lựa chọn sheet không hợp lệ.', "INVALID_SHEET_SELECTION")
+        frames = []
+        previous_header = None
+        for name in sheet_names:
+            ledger = None
+            if source_entry is not None:
+                ledger = {
+                    "sheet": name,
+                    "rows": [],
+                    "counts": dict.fromkeys(("physical", "blank", "unprocessed", "accepted", "rejected"), 0),
+                }
+                source_entry["sheets"].append(ledger)
+            ws = book[name]
+            rows = ws.iter_rows()
+            first = next(rows, ())
+            values = [cell.value for cell in first]
+            while values and values[-1] is None:
+                values.pop()
+            headers = [' '.join(str(v).split()) if v is not None else '' for v in values]
+            keys = [_header_key(v) for v in headers]
+            if not headers or any(not k for k in keys) or len(set(keys)) != len(keys):
+                raise _input_error(f'{path.name}/{name}: tiêu đề trống hoặc trùng; xác minh profile.', "INVALID_HEADER")
+            reserved = {'SourceRow','SourceSheetIndex','SourceSheet','SourceSHA256','ContainerRaw','TransactionTimeField',Col.SOURCE_FILE,Col.SOURCE_KEY,Col.MOVE_TYPE,Col.TRANSACTION_TIME}
+            metadata_keys = {_header_key(c) for c in reserved}
+            if set(keys) & metadata_keys or any(c.startswith(_header_key("TimePrecise")) for c in keys):
+                raise _input_error(f'{path.name}/{name}: cột nguồn trùng tên metadata hệ thống.', "RESERVED_HEADER")
+            if previous_header is not None and headers != previous_header:
+                raise _input_error(f'{path.name}: các sheet được chọn có schema khác nhau.', "INCONSISTENT_SHEET_HEADERS")
+            previous_header = headers
+            records = []
+            for row_number, (cells, raw_cells) in enumerate(zip(rows, formulas[name].iter_rows(min_row=2)), 2):
+                vals = [c.value for c in cells]
+                if any(c.data_type == 'f' and (i >= len(vals) or vals[i] is None) for i,c in enumerate(raw_cells)):
+                    if ledger is not None:
+                        _observe_row(ledger, row_number, "rejected", "MISSING_FORMULA_CACHE")
+                    raise _input_error(f'{path.name}/{name}:{row_number}: công thức thiếu cached value.', "MISSING_FORMULA_CACHE")
+                if not any(v is not None and str(v).strip() for v in vals):
+                    if ledger is not None:
+                        _observe_row(ledger, row_number, "blank", "BLANK_ROW")
+                    continue
+                if any(v is not None for v in vals[len(headers):]):
+                    if ledger is not None:
+                        _observe_row(ledger, row_number, "rejected", "DATA_OUTSIDE_HEADER")
+                    raise _input_error(f'{path.name}/{name}:{row_number}: dữ liệu ngoài tiêu đề.', "DATA_OUTSIDE_HEADER")
+                if ledger is not None:
+                    _observe_row(ledger, row_number, "unprocessed")
+                record = dict(zip(headers, (vals + [None] * len(headers))[:len(headers)]))
+                for i,col in enumerate(headers):
+                    if col in TIME_PRIORITY_COLS and i < len(cells):
+                        cell = cells[i]
+                        value = cell.value
+                        if isinstance(value, datetime):
+                            record[f'TimePrecise:{col}'] = is_datetime(cell.number_format) in ('datetime', 'time')
+                        else:
+                            from data.data_transformer import _has_explicit_time
+                            record[f'TimePrecise:{col}'] = _has_explicit_time(value)
+                record.update(SourceRow=row_number, SourceSheetIndex=book.sheetnames.index(name), SourceSheet=name)
+                records.append(record)
+            columns = headers + [f'TimePrecise:{c}' for c in headers if c in TIME_PRIORITY_COLS] + ['SourceRow','SourceSheetIndex','SourceSheet']
+            frames.append(pd.DataFrame(records, columns=columns))
+        frame = pd.concat(frames, ignore_index=True)
+        frame['SourceSHA256'] = fingerprint
+        if source_entry is not None:
+            source_entry.update(status="read", complete=True)
+        return frame
+
+
+def load_and_transform_one_file(file_path: Path, file_name: str, file_key: str,
+                                cleaned_files_dir: Path, max_retries: int = 3,
+                                sheet_names=None, *, source_accounting=None) -> pd.DataFrame:
+    entry = source_accounting.setdefault(file_key, _source_entry(file_name)) if source_accounting is not None else None
+    if file_path.suffix.lower() not in {".xlsx", ".xlsm"}:
+        raise DataLoadError(
+            f'Định dạng không hỗ trợ: {file_name}. Hãy xuất lại thành .xlsx hoặc .xlsm.',
+            {"source_reason": "UNSUPPORTED_FORMAT"},
+        )
+    cleaned_files_dir.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, max_retries + 1):
+        if entry is not None:
+            entry.update(_source_entry(file_name))
         try:
-            df = pd.read_excel(file_path, engine='openpyxl')
-            break  # Success, exit retry loop
-        except FileNotFoundError:
-            logging.error(f"Không tìm thấy file: {file_name}")
-            return pd.DataFrame()
-        except PermissionError as e:
-            last_error = e
-            if attempt < max_retries:
-                wait_time = attempt * 2  # Exponential backoff: 2s, 4s, 6s
-                logging.warning(f"[Retry {attempt}/{max_retries}] File đang bị lock: {file_name}. Đợi {wait_time}s...")
-                time.sleep(wait_time)  # time đã import ở đầu file
-            else:
-                logging.error(f"Không có quyền truy cập file sau {max_retries} lần thử: {file_name}")
-                return pd.DataFrame()
-        except Exception as e:
-            last_error = e
-            if attempt < max_retries:
-                wait_time = attempt
-                logging.warning(f"[Retry {attempt}/{max_retries}] Lỗi đọc file {file_name}: {e}. Thử lại sau {wait_time}s...")
-                time.sleep(wait_time)  # time đã import ở đầu file
-            else:
-                logging.error(f"Lỗi khi đọc file {file_name} sau {max_retries} lần thử: {e}")
-                return pd.DataFrame()
+            df = _read_source_workbook(file_path, sheet_names, source_entry=entry)
+            break
+        except ValidationError:
+            raise
+        except Exception as exc:
+            if isinstance(exc, FileNotFoundError) or attempt == max_retries:
+                failure = "SOURCE_NOT_FOUND" if isinstance(exc, FileNotFoundError) else "UNREADABLE_WORKBOOK"
+                raise DataLoadError(
+                    f'Không đọc được file: {file_name}', {'reason': str(exc), 'source_reason': failure},
+                ) from exc
+            logging.warning('Thử lại %s: %s', file_name, exc)
+            time.sleep(attempt)
     else:
-        # All retries exhausted
-        logging.error(f"Không thể đọc file {file_name} sau {max_retries} lần thử: {last_error}")
-        return pd.DataFrame()
-
+        raise DataLoadError(f'Không đọc được file: {file_name}')
     df = clean_column_names(df)
+    if df.columns.duplicated().any():
+        raise _input_error(f'{file_name}: tên cột trùng sau chuẩn hóa.', "AMBIGUOUS_HEADER")
     df[Col.SOURCE_FILE] = file_name
     df[Col.SOURCE_KEY] = file_key
-
-    possible_container_cols = ['Container', 'Số Container']
-    found_col = next((col for col in possible_container_cols if col in df.columns), None)
-    if not found_col:
-        logging.warning(f"File {file_name} không có cột container. Bỏ qua...")
-        return pd.DataFrame()
-    
-    df.rename(columns={found_col: Col.CONTAINER}, inplace=True)
+    try:
+        found = _find_column(df, ['Container', Col.CONTAINER])
+    except ValidationError:
+        record_source_rows(source_accounting, df, "rejected", "AMBIGUOUS_CONTAINER_HEADER")
+        raise
+    if not found:
+        record_source_rows(source_accounting, df, "rejected", "MISSING_CONTAINER_HEADER")
+        raise DataLoadError(f'{file_name}: thiếu cột container.', {"source_reason": "MISSING_CONTAINER_HEADER"})
+    df.rename(columns={found: Col.CONTAINER}, inplace=True)
+    df['ContainerRaw'] = df[Col.CONTAINER]
     df[Col.CONTAINER] = ultimate_clean_series(df[Col.CONTAINER])
-    df.dropna(subset=[Col.CONTAINER], inplace=True)
-    if df.empty: return pd.DataFrame()
-
-    for col in [Col.PHUONG_AN, Col.VAO_RA]:
-        if col in df.columns:
+    bad = df[Col.CONTAINER].isna()
+    if bad.any():
+        record_source_rows(source_accounting, df.loc[bad], "rejected", "MISSING_CONTAINER")
+        write_text_excel(df.loc[bad], cleaned_files_dir / f'rejected_{file_key}.xlsx')
+        raise _input_error(f'{file_name}: {int(bad.sum())} dòng thiếu mã container; xem rejected_{file_key}.xlsx.', "MISSING_CONTAINER")
+    if source_accounting is not None:
+        unusual = set()
+        for container in df[Col.CONTAINER].unique():
+            try:
+                validate_container_id(container, strict=True)
+            except InvalidContainerError:
+                unusual.add(container)
+        record_source_rows(source_accounting, df[df[Col.CONTAINER].isin(unusual)], "warning", "ISO_6346")
+    if file_key in {'gate_in', 'gate_out'}:
+        try:
+            explicit = _find_vao_ra_column(df)
+        except ValidationError:
+            record_source_rows(source_accounting, df, "rejected", "AMBIGUOUS_DIRECTION_HEADER")
+            raise
+        if explicit is not None and explicit != Col.VAO_RA:
+            df[Col.VAO_RA] = df[explicit]
+    for col in (Col.PHUONG_AN, Col.VAO_RA):
+        if col in df:
             df[col] = normalize_vietnamese_text(df[col])
-
     df = standardize_datetime_columns(df)
+    if file_key.endswith('_combined'):
+        df[Col.MOVE_TYPE] = 'UNKNOWN'
+    else:
+        df = apply_business_rules(df)
     df = assign_transaction_time(df)
-    df = apply_business_rules(df)
-    
-    # <<< NÂNG CẤP: Tối ưu hóa bộ nhớ với kiểu 'category' >>>
-    for col in [Col.OPERATOR, Col.FE, Col.SOURCE_KEY, Col.MOVE_TYPE, Col.PHUONG_AN]:
-        if col in df.columns:
-            df[col] = df[col].astype('category')
-    
-    cleaned_output_path = cleaned_files_dir / f"cleaned_{file_key}.xlsx"
-    df.to_excel(cleaned_output_path, index=False, engine='openpyxl')
-    
+    # Avoid categorical ordering affecting tie-breaks and cross-file source changes.
+    write_text_excel(df, cleaned_files_dir / f'cleaned_{file_key}.xlsx')
     return df
 
-def load_all_data(files_config: Dict[str, str], input_dir: Path, report_folder: Path) -> Dict[str, pd.DataFrame]:
-    logging.info("--- GIAI ĐOẠN 1: TẢI VÀ BIẾN ĐỔI DỮ LIỆU ---")
-    
-    cleaned_files_dir = report_folder / "0a_Cleaned_Files"
-    cleaned_files_dir.mkdir(exist_ok=True)
-    
-    file_dfs = {}
-    for key, filename_or_list in files_config.items():
-        # Bỏ qua các keys đặc biệt (như duplicate_warnings)
-        if key == 'duplicate_warnings':
+
+def load_all_data(files_config: Dict[str, str], input_dir: Path, report_folder: Path,
+                  *, source_accounting=None) -> Dict[str, pd.DataFrame]:
+    cleaned = report_folder / '0a_Cleaned_Files'
+    cleaned.mkdir(parents=True, exist_ok=True)
+    result = {}
+    seen = set()
+    initialize_source_accounting(source_accounting, files_config)
+    for key, value in files_config.items():
+        if key in ('duplicate_warnings', 'conflict_warnings'):
+            if value:
+                raise ValidationError('Có file trùng hoặc xung đột; cần chọn lại bộ file nguồn.', {'key': key})
             continue
-            
-        if isinstance(filename_or_list, list):
-            # Nếu là list, chỉ lấy file đầu tiên (đã có warning ở grouping stage)
-            filename = filename_or_list[0]
-            logging.warning(f"[{key}] Có {len(filename_or_list)} files, chỉ dùng file đầu: {filename}")
-        else:
-            filename = filename_or_list
-            
-        df = load_and_transform_one_file(input_dir / filename, filename, key, cleaned_files_dir)
-        file_dfs[key] = df
-    
-    file_dfs = _split_combined_files(file_dfs, cleaned_files_dir)
-    
-    return file_dfs
+        try:
+            if isinstance(value, list):
+                if len(value) != 1:
+                    raise _input_error(f'{key}: cần chọn đúng một file nguồn.', "AMBIGUOUS_SOURCE_ROLE")
+                value = value[0]
+            path = (input_dir / value).resolve()
+            if not path.is_relative_to(input_dir.resolve()):
+                raise DataLoadError('File nằm ngoài thư mục đầu vào.', {"source_reason": "SOURCE_OUTSIDE_INPUT"})
+            if path in seen:
+                raise _input_error(f'File {value} được gán nhiều vai trò.', "DUPLICATE_SOURCE_ROLE")
+            seen.add(path)
+            result[key] = load_and_transform_one_file(
+                path, str(value), key, cleaned, source_accounting=source_accounting,
+            )
+        except (DataLoadError, ValidationError) as error:
+            if source_accounting is not None:
+                source_accounting[key].update(
+                    status="error", error=error.details.get("source_reason", "INVALID_SOURCE"),
+                )
+            raise
+    return _split_combined_files(result, cleaned, source_accounting=source_accounting)
 
 
-def _split_combined_files(file_dfs: Dict[str, pd.DataFrame], cleaned_files_dir: Path) -> Dict[str, pd.DataFrame]:
-    """
-    V4.5.2: Tách các file chung (GATE, SHIFTING, NHAPXUAT) thành các phần riêng biệt.
-    Dựa trên cột Vào/Ra hoặc Hướng công việc.
-    """
-    # Các cột có thể chứa thông tin vào/ra
-    vao_keywords = ['VÀO', 'VAO', 'Vào', 'IN', 'In', 'NHẬP', 'Nhập', 'NHAP']
-    ra_keywords = ['RA', 'Ra', 'OUT', 'Out', 'XUẤT', 'Xuất', 'XUAT']
-    
-    # 1. Tách GATE (nếu có gate_combined)
-    if 'gate_combined' in file_dfs and not file_dfs['gate_combined'].empty:
-        df_gate = file_dfs['gate_combined']
-        logging.info(f"  -> Đang tách GATE file ({len(df_gate)} records)...")
-        
-        # Tìm cột vào/ra
-        vao_ra_col = _find_vao_ra_column(df_gate)
-        if vao_ra_col:
-            mask_vao = df_gate[vao_ra_col].astype(str).str.upper().str.strip().isin([k.upper() for k in vao_keywords])
-            mask_ra = df_gate[vao_ra_col].astype(str).str.upper().str.strip().isin([k.upper() for k in ra_keywords])
-            
-            df_gate_in = df_gate[mask_vao].copy()
-            df_gate_out = df_gate[mask_ra].copy()
-            
-            if not df_gate_in.empty:
-                df_gate_in[Col.SOURCE_KEY] = 'gate_in'
-                df_gate_in.to_excel(cleaned_files_dir / "cleaned_gate_in.xlsx", index=False)
-                file_dfs['gate_in'] = pd.concat([file_dfs.get('gate_in', pd.DataFrame()), df_gate_in], ignore_index=True)
-                logging.info(f"    + Gate IN: {len(df_gate_in)} containers")
-                
-            if not df_gate_out.empty:
-                df_gate_out[Col.SOURCE_KEY] = 'gate_out'
-                df_gate_out.to_excel(cleaned_files_dir / "cleaned_gate_out.xlsx", index=False)
-                file_dfs['gate_out'] = pd.concat([file_dfs.get('gate_out', pd.DataFrame()), df_gate_out], ignore_index=True)
-                logging.info(f"    + Gate OUT: {len(df_gate_out)} containers")
-        
-        del file_dfs['gate_combined']
-    
-    # 2. Tách SHIFTING (nếu có shifting_combined)  
-    if 'shifting_combined' in file_dfs and not file_dfs['shifting_combined'].empty:
-        df_shift = file_dfs['shifting_combined']
-        logging.info(f"  -> Đang tách SHIFTING file ({len(df_shift)} records)...")
-        
-        # Tìm cột chứa thông tin loại shifting (có thể là 'Hướng công việc' hoặc tương tự)
-        shift_col = _find_shifting_type_column(df_shift)
-        if shift_col:
-            # Discharge = Tàu đưa container xuống bãi (nhập bãi)
-            mask_discharge = df_shift[shift_col].astype(str).str.upper().str.contains('DISCHARGE', regex=False, na=False)
-            # Loading = Bãi đưa container lên tàu (xuất bãi)
-            mask_loading = df_shift[shift_col].astype(str).str.upper().str.contains('LOADING', regex=False, na=False)
-            
-            df_nhap_shift = df_shift[mask_discharge].copy()
-            df_xuat_shift = df_shift[mask_loading].copy()
-            
-            if not df_nhap_shift.empty:
-                df_nhap_shift[Col.SOURCE_KEY] = 'nhap_shifting'
-                df_nhap_shift.to_excel(cleaned_files_dir / "cleaned_nhap_shifting.xlsx", index=False)
-                file_dfs['nhap_shifting'] = pd.concat([file_dfs.get('nhap_shifting', pd.DataFrame()), df_nhap_shift], ignore_index=True)
-                logging.info(f"    + Shifting Discharge: {len(df_nhap_shift)} containers")
-                
-            if not df_xuat_shift.empty:
-                df_xuat_shift[Col.SOURCE_KEY] = 'xuat_shifting'
-                df_xuat_shift.to_excel(cleaned_files_dir / "cleaned_xuat_shifting.xlsx", index=False)
-                file_dfs['xuat_shifting'] = pd.concat([file_dfs.get('xuat_shifting', pd.DataFrame()), df_xuat_shift], ignore_index=True)
-                logging.info(f"    + Shifting Loading: {len(df_xuat_shift)} containers")
-        
-        del file_dfs['shifting_combined']
-    
-    # 3. Tách NHAPXUAT (nếu có nhapxuat_combined)
-    if 'nhapxuat_combined' in file_dfs and not file_dfs['nhapxuat_combined'].empty:
-        df_nx = file_dfs['nhapxuat_combined']
-        logging.info(f"  -> Đang tách NHAPXUAT file ({len(df_nx)} records)...")
-        
-        huong_col = _find_huong_column(df_nx)
-        
-        if huong_col:
-            # Export = Xuất tàu (container từ bãi lên tàu)
-            mask_export = df_nx[huong_col].astype(str).str.upper().str.contains('EXPORT|XUẤT|XUAT', regex=True, na=False)
-            # Import = Nhập tàu (container từ tàu xuống bãi)
-            mask_import = df_nx[huong_col].astype(str).str.upper().str.contains('IMPORT|NHẬP|NHAP', regex=True, na=False)
-            
-            df_xuat = df_nx[mask_export].copy()
-            df_nhap = df_nx[mask_import].copy()
-            
-            if not df_nhap.empty:
-                df_nhap[Col.SOURCE_KEY] = 'nhap_tau'
-                df_nhap.to_excel(cleaned_files_dir / "cleaned_nhap_tau.xlsx", index=False)
-                file_dfs['nhap_tau'] = pd.concat([file_dfs.get('nhap_tau', pd.DataFrame()), df_nhap], ignore_index=True)
-                logging.info(f"    + Nhập tàu (Import): {len(df_nhap)} containers")
-            
-            if not df_xuat.empty:
-                df_xuat[Col.SOURCE_KEY] = 'xuat_tau'
-                df_xuat.to_excel(cleaned_files_dir / "cleaned_xuat_tau.xlsx", index=False)
-                file_dfs['xuat_tau'] = pd.concat([file_dfs.get('xuat_tau', pd.DataFrame()), df_xuat], ignore_index=True)
-                logging.info(f"    + Xuất tàu (Export): {len(df_xuat)} containers")
-        else:
-            logging.warning("    ! Không tìm thấy cột Hướng trong file NHAPXUAT")
-        
-        del file_dfs['nhapxuat_combined']
-    
-    return file_dfs
+def _header_key(value):
+    return ''.join(unidecode(str(value)).upper().split())
+
+
+def _find_column(df, aliases):
+    keys = {_header_key(alias) for alias in aliases}
+    matches = [column for column in df.columns if _header_key(column) in keys]
+    if len(matches) > 1:
+        raise _input_error(f'Cột nguồn mơ hồ: {matches}. Cần chọn một cột chuẩn.', "AMBIGUOUS_HEADER")
+    return matches[0] if matches else None
 
 
 def _find_vao_ra_column(df: pd.DataFrame) -> Optional[str]:
-    """Tìm cột chứa thông tin Vào/Ra trong DataFrame."""
-    possible_cols = ['Vào/ Ra', 'Vào/Ra', 'VAO/RA', 'VaoRa', 'Direction', Col.VAO_RA]
-    for col in possible_cols:
-        if col in df.columns:
-            return col
-    # Tìm theo pattern
-    for col in df.columns:
-        if 'vào' in col.lower() or 'ra' in col.lower():
-            return col
-    return None
+    return _find_column(df, ['Vào/Ra', 'VaoRa', 'Direction', 'IN/OUT'])
 
 
 def _find_huong_column(df: pd.DataFrame) -> Optional[str]:
-    """Tìm cột chứa thông tin Hướng (Import/Export) trong DataFrame."""
-    possible_cols = ['Hướng', 'Huong', 'Direction', 'HƯỚNG', 'HUONG']
-    for col in possible_cols:
-        if col in df.columns:
-            return col
-    # Tìm theo pattern
-    for col in df.columns:
-        if 'hướng' in col.lower() and 'công' not in col.lower():  # Tránh nhầm với 'Hướng công việc'
-            return col
-    return None
+    return _find_column(df, ['Hướng', 'Direction'])
 
 
 def _find_shifting_type_column(df: pd.DataFrame) -> Optional[str]:
-    """Tìm cột chứa loại Shifting (Discharge/Loading)."""
-    possible_cols = ['Hướng công việc', 'Huong cong viec', 'ShiftType', 'Type', 'Loại']
-    for col in possible_cols:
-        if col in df.columns:
-            return col
-    for col in df.columns:
-        if 'hướng' in col.lower() or 'việc' in col.lower() or 'shift' in col.lower():
-            return col
-    return None
+    return _find_column(df, ['Hướng công việc', 'ShiftType', 'Type', 'Loại'])
 
 
 def _find_phuong_an_column(df: pd.DataFrame, direction: str) -> Optional[str]:
-    """Tìm cột phương án vào hoặc ra."""
-    if direction == 'vào':
-        possible_cols = ['Phương án vào', 'Phuong an vao', 'PA_Vao', Col.PHUONG_AN]
-    else:
-        possible_cols = ['Phương án ra', 'Phuong an ra', 'PA_Ra']
-    
-    for col in possible_cols:
-        if col in df.columns:
-            return col
-    return None
+    return _find_column(df, ['Phương án vào', 'PA_Vao', Col.PHUONG_AN] if direction == 'vào' else ['Phương án ra', 'PA_Ra'])
+
+
+def _split_combined_files(file_dfs: Dict[str, pd.DataFrame], cleaned_files_dir: Path,
+                          *, source_accounting=None) -> Dict[str, pd.DataFrame]:
+    def reject(key, frame, reason, message):
+        if source_accounting is not None:
+            source_accounting[key].update(status="error", error=reason)
+        record_source_rows(source_accounting, frame, "rejected", reason)
+        if not frame.empty:
+            write_text_excel(frame.assign(RejectReason=reason), cleaned_files_dir / f'rejected_{key}.xlsx')
+        raise _input_error(message, reason)
+
+    profiles = [
+        ('gate_combined', _find_vao_ra_column, {'VAO', 'IN', 'NHAP'}, {'RA', 'OUT', 'XUAT'}),
+        ('shifting_combined', _find_shifting_type_column,
+         {'DISCHARGE', 'SHIFTING DISCHARGE', 'N-RESTOW', 'RESTOW IN', 'SHIFTING NHAP'},
+         {'LOADING', 'SHIFTING LOADING', 'X-RESTOW', 'RESTOW OUT', 'SHIFTING XUAT'}),
+        ('nhapxuat_combined', _find_huong_column,
+         {'IMPORT', 'NHAP', 'NHAP TAU', 'DISCHARGE'}, {'EXPORT', 'XUAT', 'XUAT TAU', 'LOADING'}),
+    ]
+    for key, find_col, in_values, out_values in profiles:
+        if key not in file_dfs:
+            continue
+        in_key, out_key = _COMBINED_OUTPUTS[key]
+        df = file_dfs[key]
+        if in_key in file_dfs or out_key in file_dfs:
+            reject(key, df, "COMPETING_SOURCE_ROLES", f'{key}: trùng nguồn với file riêng; cần chọn một bộ.')
+        try:
+            col = find_col(df)
+        except ValidationError as error:
+            reject(key, df, "AMBIGUOUS_DIRECTION_HEADER", f"{key}: {error.message}")
+        if col is None:
+            reject(key, df, "MISSING_DIRECTION_HEADER", f'{key}: không tìm thấy cột hướng giao dịch.')
+        values = normalize_vietnamese_text(df[col]) if col is not None else pd.Series(index=df.index, dtype='object')
+        inbound, outbound = values.isin(in_values), values.isin(out_values)
+        invalid = ~(inbound ^ outbound)
+        if invalid.any():
+            reject(key, df.loc[invalid], "UNCLASSIFIED_DIRECTION",
+                   f'{key}: {int(invalid.sum())} dòng không phân loại được; xem rejected_{key}.xlsx.')
+        if int(inbound.sum() + outbound.sum()) != len(df):
+            raise ValidationError(f'{key}: không bảo toàn số dòng.')
+        for new_key, mask in ((in_key, inbound), (out_key, outbound)):
+            part = df.loc[mask].copy()
+            part[Col.SOURCE_KEY] = new_key
+            part = assign_transaction_time(apply_business_rules(part))
+            write_text_excel(part, cleaned_files_dir / f'cleaned_{new_key}.xlsx')
+            file_dfs[new_key] = part
+        del file_dfs[key]
+    return file_dfs

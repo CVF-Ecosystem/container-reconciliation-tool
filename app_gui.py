@@ -387,73 +387,58 @@ F1             Show this help
             messagebox.showerror("Lỗi", f"Không thể mở folder:\n{e}")
 
     def clear_data(self):
-        """Xóa dữ liệu output để chạy lại từ đầu"""
-        result = messagebox.askyesno(
-            "⚠️ Xác nhận xóa dữ liệu",
-            "Bạn có chắc muốn xóa toàn bộ dữ liệu đã chạy?\n\n"
-            "Điều này sẽ xóa:\n"
-            "• Tất cả file báo cáo trong thư mục Output\n"
-            "• Lịch sử tồn bãi (history database)\n"
-            "• File kết quả JSON\n\n"
-            "Thao tác này không thể hoàn tác!",
-            icon='warning'
-        )
-        
-        if result:
-            try:
-                import shutil
-                output_dir = config.OUTPUT_DIR
-                
-                files_deleted = 0
-                
-                if output_dir.exists():
-                    for item in output_dir.iterdir():
-                        if item.is_file():
-                            item.unlink()
-                            files_deleted += 1
-                        elif item.is_dir():
-                            shutil.rmtree(item)
-                            files_deleted += 1
-                
-                history_db_path = output_dir / "container_history.db"
-                if history_db_path.exists():
-                    history_db_path.unlink()
-                    logging.info("Đã xóa database lịch sử")
-                
-                results_json = output_dir / "latest_results.json"
-                if results_json.exists():
-                    results_json.unlink()
-                
-                logging.info(f"Đã xóa {files_deleted} file/thư mục trong Output")
-                messagebox.showinfo(
-                    "✅ Hoàn thành",
-                    f"Đã xóa thành công {files_deleted} file/thư mục.\n\n"
-                    "Bạn có thể chạy lại đối soát từ đầu."
-                )
-            
-            except Exception as e:
-                logging.error(f"Lỗi khi xóa dữ liệu: {e}")
-                messagebox.showerror("Lỗi", f"Không thể xóa dữ liệu:\n{e}")
+        messagebox.showwarning('Bảo toàn lịch sử', 'RC2 không xóa output tự động. Sao lưu toàn bộ data_output, đóng ứng dụng rồi để người quản trị xử lý thư mục lưu trữ.')
 
     def start_reconciliation(self):
         if self.processor_thread and self.processor_thread.is_alive():
-            messagebox.showwarning("Processing", "Another process is already running.")
+            messagebox.showwarning('Đang xử lý', 'Một lần chạy khác đang thực hiện.')
             return
+        from datetime import datetime
+        day = simpledialog.askstring('Kỳ đối soát', 'Ngày kết thúc kỳ (dd-mm-yyyy). Bỏ trống = chỉ xem trước.', parent=self)
+        if day is None:
+            return
+        self.recon_date = None
+        self.recon_slot = None
+        if day.strip():
+            try:
+                self.recon_date = datetime.strptime(day.strip(), '%d-%m-%Y').date()
+            except ValueError:
+                messagebox.showerror('Ngày không hợp lệ', 'Nhập đúng dd-mm-yyyy.')
+                return
+            slot = simpledialog.askstring('Ca đối soát', 'Nhập 8H, 15H hoặc FULL (08h hôm trước đến 08h hôm nay).', parent=self)
+            if slot is None:
+                return
+            slot = slot.strip().upper()
+            if slot not in ('8H','15H','FULL'):
+                messagebox.showerror('Ca không hợp lệ', 'Chọn 8H, 15H hoặc FULL.')
+                return
+            self.recon_slot = None if slot == 'FULL' else slot
+            from core.rc_integrity import period_for_slot
+            start, end = period_for_slot(self.recon_date, self.recon_slot)
+            if not messagebox.askyesno('Xác nhận kỳ', f'Xác nhận TỒN CŨ tại {start}, TỒN MỚI tại {end}, và file giao dịch thuộc kỳ này?'):
+                return
         self.set_gui_state(processing=True)
         self.processor_thread = threading.Thread(target=self.processing_worker, daemon=True)
         self.processor_thread.start()
 
     def processing_worker(self):
         try:
-            self.latest_report_folder = run_full_reconciliation_process(config.INPUT_DIR, config.OUTPUT_DIR)
+            self.latest_report_folder = run_full_reconciliation_process(config.INPUT_DIR, config.OUTPUT_DIR, period_date=self.recon_date, time_slot=self.recon_slot)
             self.after(0, self.on_finished)
         except Exception as e:
             logging.error(f"Lỗi nghiêm trọng trong quá trình xử lý: {e}", exc_info=True)
             self.after(0, self.on_error, str(e))
 
     def on_finished(self):
+        import json
         self.set_gui_state(processing=False)
-        messagebox.showinfo("Complete", f"Processing finished successfully!\nReports are saved in:\n{self.latest_report_folder}")
+        manifest = json.loads((self.latest_report_folder / 'run_manifest.json').read_text(encoding='utf-8'))
+        status = manifest.get('data_status', 'REVIEW_REQUIRED')
+        msg = f"Trạng thái: {status}\nBáo cáo: {self.latest_report_folder}\nEmail tự động tắt."
+        if status == 'NO_KNOWN_EXCEPTION' and manifest.get('status') == 'SUCCESS':
+            messagebox.showinfo('Đã xử lý (chưa phê duyệt nghiệp vụ)', msg)
+        else:
+            messagebox.showwarning('Cần xác minh / xem trước', msg)
 
     def on_error(self, error_message):
         self.set_gui_state(processing=False)

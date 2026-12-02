@@ -12,7 +12,6 @@ def validate_dataframes_structure(all_dfs: Dict[str, pd.DataFrame], config: Dict
     logging.info("--- BẮT ĐẦU KIỂM TRA LỚP 1: CẤU TRÚC TỐI THIỂU ---")
     
     for key, df in all_dfs.items():
-        if df.empty: continue
         required_groups = config.get(key)
         if not required_groups: continue
 
@@ -20,7 +19,7 @@ def validate_dataframes_structure(all_dfs: Dict[str, pd.DataFrame], config: Dict
         for col_group in required_groups:
             found = any(alias in df_columns for alias in col_group)
             if not found:
-                logging.error(f"  -> Lỗi Cấu trúc: File '{df.iloc[0]['SourceFile']}' (key: {key}) thiếu cột bắt buộc. Cần có một trong các cột sau: {col_group}")
+                logging.error(f"  -> Lỗi Cấu trúc: File '{key}' (key: {key}) thiếu cột bắt buộc. Cần có một trong các cột sau: {col_group}")
                 is_valid = False
             
     if not is_valid:

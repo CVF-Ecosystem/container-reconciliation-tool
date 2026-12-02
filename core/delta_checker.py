@@ -11,7 +11,27 @@ def find_latest_report_folder(output_dir: Path, current_report_folder_name: str)
         report_folders = [d for d in report_folders if d.name != current_report_folder_name]
         if not report_folders:
             return None
-        latest_folder = sorted(report_folders, key=lambda d: d.name)[-1]
+        # Compare only published runs. mtime is run order, not the locale-dependent DD.MM.YYYY string.
+        import json
+        from core.rc_publish import current_state
+        from utils.history_db import HistoryDatabase
+        import sqlite3
+        db = current_state(output_dir) / HistoryDatabase.DB_FILENAME
+        if not db.is_file():
+            return None
+        with sqlite3.connect(db) as conn:
+            published = {Path(row[0]).resolve() for row in conn.execute('SELECT report_folder FROM runs') if row[0]}
+        valid = []
+        for folder in report_folders:
+            try:
+                manifest = folder / 'run_manifest.json'
+                if folder.resolve() in published and manifest.is_file() and json.loads(manifest.read_text(encoding='utf-8')).get('status') == 'SUCCESS':
+                    valid.append(folder)
+            except (OSError, ValueError):
+                continue
+        if not valid:
+            return None
+        latest_folder = max(valid, key=lambda d: (d / 'run_manifest.json').stat().st_mtime_ns)
         return latest_folder
     except Exception as e:
         logging.error(f"Lỗi khi tìm thư mục báo cáo cũ: {e}")
@@ -19,11 +39,11 @@ def find_latest_report_folder(output_dir: Path, current_report_folder_name: str)
 
 def read_summary_from_report(report_folder: Path) -> pd.DataFrame | None:
     """Đọc file 0. Summary.xlsx từ một thư mục báo cáo."""
-    summary_path = report_folder / "0. Summary.xlsx"
+    summary_path = report_folder / "1. SUMMARY.xlsx"
     if not summary_path.exists():
         return None
     try:
-        df = pd.read_excel(summary_path).set_index('Hang muc')
+        df = pd.read_excel(summary_path, sheet_name='1_Tong_Hop_Chinh').set_index('Hang muc')
         return df
     except Exception as e:
         logging.error(f"Lỗi khi đọc file summary cũ từ {summary_path}: {e}")

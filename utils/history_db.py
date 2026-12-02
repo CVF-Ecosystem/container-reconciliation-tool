@@ -5,10 +5,45 @@ Enables historical analysis and comparison between runs.
 import sqlite3
 import json
 import logging
+import re
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, Optional, List
 import pandas as pd
+
+
+_SNAPSHOT_TABLE_SCHEMA = """(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    snapshot_date DATE NOT NULL,
+    time_slot TEXT,
+    container_id TEXT NOT NULL,
+    fe TEXT,
+    iso TEXT,
+    operator TEXT,
+    location TEXT,
+    job_order TEXT,
+    ngay_nhap_bai DATE,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(snapshot_date, time_slot, container_id)
+)"""
+_LEGACY_SNAPSHOT_COLUMNS = {
+    "id": ("INTEGER", 0, None, 1, 0),
+    "snapshot_date": ("DATE", 1, None, 0, 0),
+    "container_id": ("TEXT", 1, None, 0, 0),
+    "fe": ("TEXT", 0, None, 0, 0),
+    "iso": ("TEXT", 0, None, 0, 0),
+    "operator": ("TEXT", 0, None, 0, 0),
+    "location": ("TEXT", 0, None, 0, 0),
+    "job_order": ("TEXT", 0, None, 0, 0),
+    "ngay_nhap_bai": ("DATE", 0, None, 0, 0),
+    "created_at": ("DATETIME", 0, "CURRENT_TIMESTAMP", 0, 0),
+}
+_SNAPSHOT_INDEX_COLUMNS = {
+    "idx_snapshot_date": ("snapshot_date",),
+    "idx_container_id": ("container_id",),
+    "idx_snapshot_slot": ("snapshot_date", "time_slot"),
+}
 
 
 class HistoryDatabase:
@@ -23,20 +58,45 @@ class HistoryDatabase:
     
     DB_FILENAME = "reconciliation_history.db"
     
-    def __init__(self, output_dir: Path):
+    def __init__(self, output_dir: Path, *, read_only: bool = False, migrate_legacy: bool = False):
         """
         Initialize the history database.
         
         Args:
             output_dir: Directory where the database file will be stored.
+            read_only: Open the current state without creating or migrating it.
+            migrate_legacy: Allow schema conversion on a separate staged copy.
         """
-        self.db_path = output_dir / self.DB_FILENAME
-        self._init_database()
+        from core.rc_publish import current_state
+        self.db_path = current_state(output_dir) / self.DB_FILENAME
+        self._read_only = read_only
+        if not read_only:
+            self._init_database(migrate_legacy=migrate_legacy)
+
+    def connect(self) -> sqlite3.Connection:
+        if self._read_only:
+            return sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True)
+        return sqlite3.connect(self.db_path)
+
+    def supports_snapshot_recovery(self) -> bool:
+        """Whether this existing database can identify exact, published snapshots."""
+        try:
+            self.db_path.stat()
+        except FileNotFoundError:
+            return False
+        with closing(self.connect()) as conn:
+            snapshots = {row[1] for row in conn.execute("PRAGMA table_info(container_snapshots)")}
+            runs = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+        return {
+            "snapshot_date", "time_slot", "container_id", "fe", "iso",
+            "operator", "location", "job_order", "ngay_nhap_bai",
+        } <= snapshots and {"id", "run_timestamp", "report_folder", "time_slot"} <= runs
     
-    def _init_database(self) -> None:
+    def _init_database(self, *, migrate_legacy: bool = False) -> None:
         """Create tables if they don't exist."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             
             # Main runs table
             cursor.execute("""
@@ -72,22 +132,8 @@ class HistoryDatabase:
             
             # V5.1: Daily container snapshots with time_slot support
             # time_slot = '8H', '15H', hoặc NULL (full-day)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS container_snapshots (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    snapshot_date DATE NOT NULL,
-                    time_slot TEXT,
-                    container_id TEXT NOT NULL,
-                    fe TEXT,
-                    iso TEXT,
-                    operator TEXT,
-                    location TEXT,
-                    job_order TEXT,
-                    ngay_nhap_bai DATE,
-                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE(snapshot_date, time_slot, container_id)
-                )
-            """)
+            cursor.execute(f"CREATE TABLE IF NOT EXISTS container_snapshots {_SNAPSHOT_TABLE_SCHEMA}")
+            self._ensure_snapshot_schema(cursor, migrate_legacy=migrate_legacy)
             
             # V4.7.2: Container transactions - Lịch sử giao dịch IN/OUT
             cursor.execute("""
@@ -106,18 +152,18 @@ class HistoryDatabase:
                 )
             """)
             
-            # V5.1: Migration - thêm cột time_slot nếu chưa có
-            try:
-                cursor.execute("ALTER TABLE container_snapshots ADD COLUMN time_slot TEXT")
-                logging.info("Added time_slot column to container_snapshots")
-            except sqlite3.OperationalError:
-                pass  # Column already exists
-            
-            try:
+            tx_columns = {row[1] for row in cursor.execute('PRAGMA table_info(container_transactions)')}
+            if 'transaction_timestamp' not in tx_columns:
+                cursor.execute('ALTER TABLE container_transactions ADD COLUMN transaction_timestamp TEXT')
+            if 'event_key' not in tx_columns:
+                cursor.execute('ALTER TABLE container_transactions ADD COLUMN event_key TEXT')
+            for col, typ in [('source_hash','TEXT'), ('source_file','TEXT'), ('source_sheet','TEXT'), ('source_row','TEXT')]:
+                if col not in tx_columns:
+                    cursor.execute(f'ALTER TABLE container_transactions ADD COLUMN {col} {typ}')
+            cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_trans_event_key ON container_transactions(event_key)')
+            run_columns = {row[1] for row in cursor.execute("PRAGMA table_info(runs)")}
+            if "time_slot" not in run_columns:
                 cursor.execute("ALTER TABLE runs ADD COLUMN time_slot TEXT")
-                logging.info("Added time_slot column to runs")
-            except sqlite3.OperationalError:
-                pass  # Column already exists
             
             # Index for faster queries
             cursor.execute("""
@@ -143,6 +189,82 @@ class HistoryDatabase:
             
             conn.commit()
             logging.info(f"History database initialized at {self.db_path}")
+
+    def _ensure_snapshot_schema(self, cursor: sqlite3.Cursor, *, migrate_legacy: bool) -> None:
+        indexes = []
+        for _, name, unique, origin, partial in cursor.execute("PRAGMA index_list(container_snapshots)").fetchall():
+            index_keys = cursor.execute(
+                "SELECT name, [desc], coll FROM pragma_index_xinfo(?) WHERE [key] = 1 ORDER BY seqno",
+                (name,),
+            ).fetchall()
+            keys = tuple(col for col, _, _ in index_keys)
+            ordinary = not partial and all(not descending and collation == "BINARY" for _, descending, collation in index_keys)
+            indexes.append((name, unique, origin, keys, ordinary))
+        unique_indexes = [(origin, keys, ordinary) for _, unique, origin, keys, ordinary in indexes if unique]
+        if unique_indexes == [("u", ("snapshot_date", "time_slot", "container_id"), True)]:
+            return
+        if unique_indexes != [("u", ("snapshot_date", "container_id"), True)]:
+            raise sqlite3.DatabaseError("Unrecognized snapshot uniqueness; history was left unchanged.")
+        if not migrate_legacy:
+            raise sqlite3.DatabaseError("Legacy snapshot history requires migration on a staged database copy.")
+
+        columns = {
+            row[1]: (row[2].upper(), row[3], row[4], row[5], row[6])
+            for row in cursor.execute("PRAGMA table_xinfo(container_snapshots)")
+        }
+        had_slot = "time_slot" in columns
+        slot = columns.pop("time_slot", None)
+        schema_sql = cursor.execute(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'container_snapshots'"
+        ).fetchone()[0]
+        sql_extensions = r"\b(CHECK|COLLATE|REFERENCES|FOREIGN|STRICT|WITHOUT|GENERATED|CONFLICT)\b"
+        related_schema = cursor.execute(
+            """SELECT 1 FROM sqlite_schema
+               WHERE (type = 'trigger' AND tbl_name = 'container_snapshots')
+                  OR (type = 'view' AND sql LIKE '%container_snapshots%')
+                  OR (type = 'table' AND sql LIKE '%REFERENCES%container_snapshots%')
+               LIMIT 1"""
+        ).fetchone()
+        if (
+            columns != _LEGACY_SNAPSHOT_COLUMNS
+            or (had_slot and slot != ("TEXT", 0, None, 0, 0))
+            or not re.search(r"\bAUTOINCREMENT\b", schema_sql, re.IGNORECASE)
+            or re.search(sql_extensions, schema_sql, re.IGNORECASE)
+            or related_schema
+            or any(
+                not unique and (origin != "c" or not ordinary or keys != _SNAPSHOT_INDEX_COLUMNS.get(name))
+                for name, unique, origin, keys, ordinary in indexes
+            )
+        ):
+            raise sqlite3.DatabaseError("Unrecognized legacy snapshot schema; history was left unchanged.")
+
+        old_sequence = cursor.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'container_snapshots'"
+        ).fetchone()
+        cursor.execute(f"CREATE TABLE rc2_snapshot_migration {_SNAPSHOT_TABLE_SCHEMA}")
+        slot_value = "time_slot" if had_slot else "NULL"
+        cursor.execute(f"""
+            INSERT INTO rc2_snapshot_migration (
+                id, snapshot_date, time_slot, container_id, fe, iso, operator,
+                location, job_order, ngay_nhap_bai, created_at
+            )
+            SELECT id, snapshot_date, {slot_value}, container_id, fe, iso, operator,
+                   location, job_order, ngay_nhap_bai, created_at
+            FROM container_snapshots
+        """)
+        cursor.execute("DROP TABLE container_snapshots")
+        cursor.execute("ALTER TABLE rc2_snapshot_migration RENAME TO container_snapshots")
+        if old_sequence:
+            cursor.execute(
+                """INSERT INTO sqlite_sequence(name, seq)
+                   SELECT 'container_snapshots', ? WHERE NOT EXISTS
+                     (SELECT 1 FROM sqlite_sequence WHERE name = 'container_snapshots')""",
+                (old_sequence[0],),
+            )
+            cursor.execute(
+                "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'container_snapshots'",
+                (old_sequence[0],),
+            )
     
     def save_run(self, results: Dict[str, Any]) -> int:
         """
@@ -159,7 +281,7 @@ class HistoryDatabase:
         run_timestamp = results.get("run_timestamp", datetime.now())
         report_folder = str(results.get("report_folder", ""))
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             cursor = conn.cursor()
             
             cursor.execute("""
@@ -167,20 +289,21 @@ class HistoryDatabase:
                     run_timestamp, report_folder,
                     ton_ly_thuyet, ton_thuc_te,
                     khop_chuan, khop_sai, thieu, thua, van_ton,
-                    future_moves, suspicious_dates
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    future_moves, suspicious_dates, time_slot
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 run_timestamp.isoformat(),
                 report_folder,
                 counts.get("ton_ly_thuyet", 0),
                 counts.get("ton_moi", 0),
                 counts.get("khop_chuan", 0),
-                counts.get("khop_sai", 0),
-                counts.get("thieu", 0),
-                counts.get("thua", 0),
-                counts.get("van_ton", 0),
+                counts.get("sai_thong_tin", 0),
+                counts.get("chenh_lech_am", 0),
+                counts.get("chenh_lech_duong", 0),
+                counts.get("xuat_tau_van_ton", 0),
                 counts.get("future_moves", 0),
-                counts.get("suspicious_dates", 0)
+                counts.get("suspicious_dates", 0),
+                results.get("time_slot")
             ))
             
             run_id = cursor.lastrowid
@@ -199,7 +322,7 @@ class HistoryDatabase:
         Returns:
             DataFrame with run history.
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     id, run_timestamp, 
@@ -220,7 +343,7 @@ class HistoryDatabase:
         Returns:
             DataFrame with date and discrepancy counts.
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     DATE(run_timestamp) as date,
@@ -259,11 +382,11 @@ class HistoryDatabase:
         
         date_str = snapshot_date.strftime('%Y-%m-%d')
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             cursor = conn.cursor()
             
             # Xóa snapshot cũ của ngày này (nếu có) để cập nhật mới
-            cursor.execute("DELETE FROM container_snapshots WHERE snapshot_date = ?", (date_str,))
+            cursor.execute("DELETE FROM container_snapshots WHERE snapshot_date = ? AND time_slot IS NULL", (date_str,))
             
             # Chuẩn bị dữ liệu dùng vectorized pandas thay vì iterrows() (nhanh hơn nhiều)
             # Dùng reindex để đảm bảo tất cả cột có cùng độ dài, tránh lỗi zip với Series rỗng
@@ -315,7 +438,7 @@ class HistoryDatabase:
         """
         date_str = target_date.strftime('%Y-%m-%d')
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     container_id as 'Số Container',
@@ -326,7 +449,7 @@ class HistoryDatabase:
                     job_order as 'Số lệnh',
                     ngay_nhap_bai as 'Ngày nhập bãi'
                 FROM container_snapshots
-                WHERE snapshot_date = ?
+                WHERE snapshot_date = ? AND time_slot IS NULL
             """
             return pd.read_sql_query(query, conn, params=(date_str,))
     
@@ -360,7 +483,7 @@ class HistoryDatabase:
         
         date_str = snapshot_date.strftime('%Y-%m-%d')
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             cursor = conn.cursor()
             
             # Xóa snapshot cũ của ngày + slot này (nếu có)
@@ -430,7 +553,7 @@ class HistoryDatabase:
         """
         date_str = target_date.strftime('%Y-%m-%d')
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             if time_slot:
                 query = """
                     SELECT 
@@ -460,57 +583,9 @@ class HistoryDatabase:
                 """
                 return pd.read_sql_query(query, conn, params=(date_str,))
     
-    def get_previous_slot_as_ton_cu(
-        self, 
-        current_date: datetime, 
-        current_slot: Optional[str] = None
-    ) -> pd.DataFrame:
-        """
-        Lấy snapshot của slot trước đó làm TON CU.
-        
-        Logic:
-        - Nếu current_slot = '15H' → lấy slot '8H' cùng ngày
-        - Nếu current_slot = '8H' → lấy slot '15H' ngày hôm trước
-        - Nếu current_slot = None (full-day) → lấy full-day ngày hôm trước
-        
-        Args:
-            current_date: Ngày hiện tại
-            current_slot: Slot hiện tại
-        
-        Returns:
-            DataFrame tồn bãi của slot trước
-        """
-        from datetime import timedelta
-        
-        if current_slot == '15H':
-            # Lấy slot 8H cùng ngày
-            df = self.get_snapshot_for_date_slot(current_date, '8H')
-            if not df.empty:
-                logging.info(f"Đã tải {len(df)} container từ slot 8H cùng ngày làm TON CU.")
-                return df
-        elif current_slot == '8H':
-            # Lấy slot 15H ngày hôm trước
-            yesterday = current_date - timedelta(days=1)
-            df = self.get_snapshot_for_date_slot(yesterday, '15H')
-            if not df.empty:
-                logging.info(f"Đã tải {len(df)} container từ slot 15H hôm qua làm TON CU.")
-                return df
-        
-        # Fallback: lấy slot gần nhất
-        yesterday = current_date - timedelta(days=1)
-        df = self.get_snapshot_for_date_slot(yesterday, current_slot)
-        if not df.empty:
-            logging.info(f"Đã tải {len(df)} container từ snapshot hôm qua làm TON CU.")
-            return df
-        
-        # Ultimate fallback: lấy bất kỳ snapshot nào của ngày hôm qua
-        df = self.get_snapshot_for_date(yesterday)
-        if not df.empty:
-            logging.info(f"Đã tải {len(df)} container từ snapshot hôm qua (any slot) làm TON CU.")
-        else:
-            logging.warning(f"Không tìm thấy snapshot nào cho ngày/slot trước đó.")
-        
-        return df
+    def get_previous_slot_as_ton_cu(self, current_date: datetime, current_slot: Optional[str] = None) -> pd.DataFrame:
+        from core.rc_integrity import exact_previous_snapshot
+        return exact_previous_snapshot(self, current_date, current_slot)
     
     def get_yesterday_as_ton_cu(self) -> pd.DataFrame:
         """
@@ -539,7 +614,7 @@ class HistoryDatabase:
         Returns:
             List các ngày (format: YYYY-MM-DD)
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT DISTINCT snapshot_date 
@@ -560,7 +635,7 @@ class HistoryDatabase:
         Returns:
             DataFrame lịch sử container
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     snapshot_date as 'Ngày',
@@ -577,55 +652,9 @@ class HistoryDatabase:
     # ========== V4.7.2: TRANSACTION LOGGING ==========
     
     def save_transactions(self, df_all_moves: pd.DataFrame, transaction_date: Optional[datetime] = None) -> int:
-        """
-        Lưu tất cả giao dịch IN/OUT vào database.
-        
-        Args:
-            df_all_moves: DataFrame chứa tất cả giao dịch
-            transaction_date: Ngày giao dịch (mặc định = hôm nay)
-        
-        Returns:
-            Số giao dịch đã lưu
-        """
-        from config import Col
-        
-        if df_all_moves.empty:
-            return 0
-        
-        if transaction_date is None:
-            transaction_date = datetime.now()
-        
-        date_str = transaction_date.strftime('%Y-%m-%d')
-        
-        with sqlite3.connect(self.db_path) as conn:
-            cursor = conn.cursor()
-            
-            count = 0
-            for _, row in df_all_moves.iterrows():
-                container_id = str(row.get(Col.CONTAINER, ''))
-                if not container_id:
-                    continue
-                
-                cursor.execute("""
-                    INSERT INTO container_transactions 
-                    (transaction_date, container_id, move_type, source_key, phuong_an, fe, iso, operator, location)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    date_str,
-                    container_id,
-                    str(row.get(Col.MOVE_TYPE, '')),
-                    str(row.get(Col.SOURCE_KEY, '')),
-                    str(row.get(Col.PHUONG_AN, '')),
-                    str(row.get(Col.FE, '')),
-                    str(row.get(Col.ISO, '')),
-                    str(row.get(Col.OPERATOR, '')),
-                    str(row.get(Col.LOCATION, ''))
-                ))
-                count += 1
-            
-            conn.commit()
-            logging.info(f"Đã lưu {count} giao dịch cho ngày {date_str}")
-            return count
+        from core.rc_events import persist_events
+        with closing(self.connect()) as conn, conn:
+            return persist_events(conn, df_all_moves, transaction_date)
     
     # ========== V4.7.2: EXPORT FUNCTIONS ==========
     
@@ -644,7 +673,7 @@ class HistoryDatabase:
         start_str = start_date.strftime('%Y-%m-%d')
         end_str = end_date.strftime('%Y-%m-%d')
         
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     snapshot_date as 'Ngày kiểm tra',
@@ -666,7 +695,8 @@ class HistoryDatabase:
         if output_path is None:
             output_path = self.db_path.parent / f"Danh_sach_ton_bai_{start_str}_to_{end_str}.xlsx"
         
-        df.to_excel(output_path, index=False, engine='openpyxl')
+        from utils.rc_excel import write_text_excel
+        write_text_excel(df, output_path)
         logging.info(f"Đã xuất {len(df)} records ra {output_path}")
         return output_path
     
@@ -720,7 +750,7 @@ class HistoryDatabase:
         Returns:
             DataFrame với cột Ngày và Số lượng
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     snapshot_date as 'Ngày',
@@ -742,10 +772,12 @@ class HistoryDatabase:
         Returns:
             DataFrame lịch sử giao dịch
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT 
                     transaction_date as 'Ngày giao dịch',
+                    transaction_timestamp as 'Thời điểm giao dịch',
+                    source_file as 'File nguồn', source_sheet as 'Sheet nguồn', source_row as 'Dòng nguồn', source_hash as 'SHA256 nguồn',
                     move_type as 'Loại di chuyển',
                     source_key as 'Nguồn chứng từ',
                     phuong_an as 'Phương án',
@@ -753,7 +785,7 @@ class HistoryDatabase:
                     location as 'Vị trí bãi'
                 FROM container_transactions
                 WHERE container_id = ?
-                ORDER BY transaction_date DESC, id DESC
+                ORDER BY COALESCE(transaction_timestamp, transaction_date) DESC, id DESC
             """
             return pd.read_sql_query(query, conn, params=(container_id,))
     
@@ -773,7 +805,7 @@ class HistoryDatabase:
         if output_path is None:
             output_path = self.db_path.parent / f"Lich_su_container_{container_id}.xlsx"
         
-        with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
+        with pd.ExcelWriter(output_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             df_snapshots.to_excel(writer, sheet_name='Tồn bãi theo ngày', index=False)
             df_transactions.to_excel(writer, sheet_name='Lịch sử giao dịch', index=False)
         
@@ -893,7 +925,7 @@ class HistoryDatabase:
             return result
         
         # So sánh với transactions đã lưu trong 7 ngày gần đây
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self.connect()) as conn, conn:
             query = """
                 SELECT DISTINCT transaction_date, container_id
                 FROM container_transactions

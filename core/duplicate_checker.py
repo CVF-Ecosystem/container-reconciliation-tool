@@ -597,7 +597,7 @@ def run_all_duplicate_checks(
             results[f'B3_duplicates_{key}'] = check_duplicate_containers(df, key.upper().replace('_', ' '))
     
     # Kiểm tra thời gian bất thường
-    all_moves_list = [df for key, df in file_dfs.items() if key != 'ton_moi' and not df.empty]
+    all_moves_list = [df for key, df in file_dfs.items() if key not in ('ton_cu', 'ton_moi') and not df.empty]
     if all_moves_list:
         df_all_moves = pd.concat(all_moves_list, ignore_index=True)
         results['B3_time_anomalies'] = check_duplicates_with_time_difference(df_all_moves, 60, "ALL MOVES")

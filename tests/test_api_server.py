@@ -117,22 +117,22 @@ class TestStatusEndpoint:
 class TestDownloadEndpoint:
     """Tests for /files/download path traversal protection."""
     
-    def test_path_traversal_blocked(self, client):
+    def test_path_traversal_blocked(self, client, auth_headers):
         """Path traversal attempts should be blocked with 403."""
         # Attempt to access file outside OUTPUT_DIR
-        response = client.get("/files/download/../../../etc/passwd")
+        response = client.get("/files/download/../../../etc/passwd", headers=auth_headers)
         assert response.status_code in (403, 404)
     
-    def test_path_traversal_with_encoded_slash(self, client):
+    def test_path_traversal_with_encoded_slash(self, client, auth_headers):
         """URL-encoded path traversal should also be blocked."""
-        response = client.get("/files/download/..%2F..%2Fetc%2Fpasswd")
+        response = client.get("/files/download/..%2F..%2Fetc%2Fpasswd", headers=auth_headers)
         assert response.status_code in (403, 404)
     
-    def test_nonexistent_file_returns_404(self, client):
+    def test_nonexistent_file_returns_404(self, client, auth_headers):
         """Non-existent file in valid path should return 404."""
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch('config.OUTPUT_DIR', Path(tmpdir)):
-                response = client.get(f"/files/download/{tmpdir}/nonexistent.xlsx")
+                response = client.get(f"/files/download/{tmpdir}/nonexistent.xlsx", headers=auth_headers)
                 assert response.status_code in (403, 404)
 
 
@@ -156,9 +156,8 @@ class TestReconcileEndpoint:
                 "include_cfs": True
             })
 
-        assert response.status_code == 200
-        assert response.json()["summary"]["task_id"] == "task-123"
-        assert mock_queue.submit_reconciliation.called
+        assert response.status_code == 503
+        assert not mock_queue.submit_reconciliation.called
     
     def test_reconcile_missing_files_returns_404(self, client, auth_headers):
         """Reconcile should return 404 when data files not found."""
@@ -168,7 +167,8 @@ class TestReconcileEndpoint:
             response = client.post("/reconcile", headers=auth_headers, json={
                 "date": "27.02.2026"
             })
-            assert response.status_code == 404
+            assert response.status_code == 503
+            assert not mock_queue.submit_reconciliation.called
     
     def test_reconcile_invalid_request(self, client, auth_headers):
         """Reconcile should return 422 for invalid request body."""
@@ -260,22 +260,27 @@ class TestCORSConfiguration:
 class TestFileListEndpoints:
     """Tests for file listing endpoints."""
     
-    def test_list_input_files_returns_list(self, client):
+    def test_list_input_files_returns_list(self, client, auth_headers):
         """Input files endpoint should return a list."""
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch('config.INPUT_DIR', Path(tmpdir)):
-                response = client.get("/files/input")
+                response = client.get("/files/input", headers=auth_headers)
                 assert response.status_code == 200
                 assert isinstance(response.json(), list)
     
-    def test_list_output_files_returns_list(self, client):
+    def test_list_output_files_returns_list(self, client, auth_headers):
         """Output files endpoint should return a list."""
         with tempfile.TemporaryDirectory() as tmpdir:
             with patch('config.OUTPUT_DIR', Path(tmpdir)):
-                response = client.get("/files/output")
+                response = client.get("/files/output", headers=auth_headers)
                 assert response.status_code == 200
                 assert isinstance(response.json(), list)
 
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_rc2_private_routes_require_auth(client):
+    for path in ("/files/input", "/files/output", "/tasks", "/reports/summary/2026-01-08"):
+        assert client.get(path).status_code == 401

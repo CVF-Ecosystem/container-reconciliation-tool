@@ -27,7 +27,7 @@ def analyze_by_operator(all_dfs: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
         logging.warning("[Operator Analyzer] Thiếu file Tồn Cũ hoặc Tồn Mới. Bỏ qua phân tích.")
         return empty_result
 
-    reverse_mapping = {code: name for name, codes in OPERATOR_MAPPING.items() for code in codes}
+    reverse_mapping = {str(code).strip().upper(): name for name, codes in OPERATOR_MAPPING.items() for code in codes}
     
     if Col.OPERATOR not in df_ton_cu.columns or Col.OPERATOR not in df_ton_moi.columns:
         logging.warning(f"[Operator Analyzer] Thiếu cột '{Col.OPERATOR}'. Bỏ qua phân tích.")
@@ -36,8 +36,8 @@ def analyze_by_operator(all_dfs: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
     # Gán Lines cho cả tồn cũ và tồn mới
     df_ton_cu = df_ton_cu.copy()
     df_ton_moi = df_ton_moi.copy()
-    df_ton_cu['Lines'] = df_ton_cu[Col.OPERATOR].apply(lambda x: reverse_mapping.get(x, 'Hang_Khac'))
-    df_ton_moi['Lines'] = df_ton_moi[Col.OPERATOR].apply(lambda x: reverse_mapping.get(x, 'Hang_Khac'))
+    df_ton_cu['Lines'] = df_ton_cu[Col.OPERATOR].apply(lambda x: reverse_mapping.get(str(x).strip().upper(), 'Hang_Khac'))
+    df_ton_moi['Lines'] = df_ton_moi[Col.OPERATOR].apply(lambda x: reverse_mapping.get(str(x).strip().upper(), 'Hang_Khac'))
 
     # Tổng hợp theo Lines
     count_cu = df_ton_cu.groupby('Lines')[Col.CONTAINER].nunique()

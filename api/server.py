@@ -202,6 +202,7 @@ if FASTAPI_AVAILABLE:
         Returns immediately with a task_id. Use GET /tasks/{task_id} to check status.
         """
         global _last_reconciliation
+        raise HTTPException(status_code=503, detail="RC2: API reconciliation disabled pending date/slot/task isolation acceptance; use desktop/batch.")
         
         try:
             from config import INPUT_DIR, OUTPUT_DIR
@@ -231,7 +232,7 @@ if FASTAPI_AVAILABLE:
             raise HTTPException(status_code=500, detail=str(e))
     
     
-    @app.get("/tasks/{task_id}", tags=["Reconciliation"])
+    @app.get("/tasks/{task_id}", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
     async def get_task_status(task_id: str):
         """
         Get status of a submitted reconciliation task.
@@ -249,7 +250,7 @@ if FASTAPI_AVAILABLE:
         return task.to_dict()
     
     
-    @app.get("/tasks", tags=["Reconciliation"])
+    @app.get("/tasks", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
     async def list_tasks(limit: int = Query(20, ge=1, le=100)):
         """List recent reconciliation tasks."""
         from utils.task_queue import get_task_queue
@@ -258,7 +259,7 @@ if FASTAPI_AVAILABLE:
         return {"tasks": task_queue.list_tasks(limit=limit)}
     
     
-    @app.delete("/tasks/{task_id}", tags=["Reconciliation"])
+    @app.delete("/tasks/{task_id}", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.RUN_RECONCILIATION))])
     async def cancel_task(task_id: str):
         """Cancel a pending reconciliation task."""
         from utils.task_queue import get_task_queue
@@ -274,7 +275,7 @@ if FASTAPI_AVAILABLE:
         
         return {"message": f"Task {task_id} cancelled"}
     
-    @app.post("/compare", response_model=CompareResponse, tags=["Reconciliation"])
+    @app.post("/compare", response_model=CompareResponse, tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.EXPORT_DATA))])
     async def compare_files(request: CompareRequest):
         """
         Compare two Excel files for container differences.
@@ -287,22 +288,29 @@ if FASTAPI_AVAILABLE:
         try:
             from utils.file_comparator import FileComparator
             
+            from config import INPUT_DIR, OUTPUT_DIR
+            paths = [Path(request.file1_path).resolve(), Path(request.file2_path).resolve()]
+            if any(not any(p.is_relative_to(Path(root).resolve()) for root in (INPUT_DIR, OUTPUT_DIR)) for p in paths):
+                raise HTTPException(status_code=403, detail="Only configured input/output paths are allowed")
+            if any(p.suffix.lower() not in {".xlsx", ".xlsm"} for p in paths):
+                raise HTTPException(status_code=400, detail="Only Excel files are supported")
+            if request.container_column != "Số Container":
+                raise HTTPException(status_code=422, detail="Custom container-column override not supported in RC2")
             comparator = FileComparator()
-            result = comparator.compare(
-                Path(request.file1_path),
-                Path(request.file2_path),
-                container_column=request.container_column
-            )
+            comparator.load_files(str(paths[0]), str(paths[1]))
+            result = comparator.compare()
             
             return CompareResponse(
                 success=True,
                 message="Comparison completed",
-                only_in_file1=len(result.get('only_in_file1', [])),
-                only_in_file2=len(result.get('only_in_file2', [])),
-                in_both=len(result.get('in_both', [])),
+                only_in_file1=result['summary']['only_in_file1_count'],
+                only_in_file2=result['summary']['only_in_file2_count'],
+                in_both=result['summary']['matching_count'],
                 details=result
             )
             
+        except HTTPException:
+            raise
         except FileNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except Exception as e:
@@ -312,7 +320,7 @@ if FASTAPI_AVAILABLE:
     
     # ============ FILE MANAGEMENT ENDPOINTS ============
     
-    @app.get("/files/input", response_model=List[FileInfo], tags=["Files"])
+    @app.get("/files/input", response_model=List[FileInfo], tags=["Files"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
     async def list_input_files():
         """List all files in the input directory."""
         from config import INPUT_DIR
@@ -332,7 +340,7 @@ if FASTAPI_AVAILABLE:
         
         return files
     
-    @app.get("/files/output", response_model=List[FileInfo], tags=["Files"])
+    @app.get("/files/output", response_model=List[FileInfo], tags=["Files"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
     async def list_output_files(
         date: Optional[str] = Query(None, description="Filter by date (DD.MM.YYYY)")
     ):
@@ -429,7 +437,7 @@ if FASTAPI_AVAILABLE:
                 detail="File upload requires python-multipart. Install dependencies from requirements.txt.",
             )
     
-    @app.get("/files/download/{file_path:path}", tags=["Files"])
+    @app.get("/files/download/{file_path:path}", tags=["Files"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.EXPORT_DATA))])
     async def download_file(file_path: str):
         """Download a report file (chỉ cho phép tải file trong OUTPUT_DIR)."""
         from config import OUTPUT_DIR
@@ -449,8 +457,8 @@ if FASTAPI_AVAILABLE:
         if not path.exists():
             raise HTTPException(status_code=404, detail="File not found")
         
-        if not path.is_file():
-            raise HTTPException(status_code=400, detail="Path is not a file")
+        if not path.is_file() or path.suffix.lower() != ".xlsx":
+            raise HTTPException(status_code=400, detail="Only Excel report files are allowed")
         
         return FileResponse(
             path=str(path),
@@ -476,6 +484,7 @@ if FASTAPI_AVAILABLE:
         Supports formats: excel, pdf, json
         """
         try:
+            raise HTTPException(status_code=503, detail="RC2: API report generation disabled pending exact-period acceptance.")
             from core_logic import load_result_metadata, load_results
             from reports.report_generator import create_reports
             from config import OUTPUT_DIR
@@ -547,7 +556,7 @@ if FASTAPI_AVAILABLE:
             logging.error(f"Report generation failed: {e}")
             raise HTTPException(status_code=500, detail=str(e))
     
-    @app.get("/reports/summary/{date}", tags=["Reports"])
+    @app.get("/reports/summary/{date}", tags=["Reports"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
     async def get_summary(date: str):
         """Get reconciliation summary for a specific date."""
         try:

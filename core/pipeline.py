@@ -11,6 +11,7 @@ Usage:
 """
 
 import logging
+from uuid import uuid4
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,6 +44,17 @@ class PipelineContext:
     
     # Runtime state (populated by steps)
     run_time: datetime = field(default_factory=datetime.now)
+    selected_files: Optional[Dict[str, str]] = None
+    period_start: Optional[datetime] = None
+    period_end: Optional[datetime] = None
+    time_slot: Optional[str] = None
+    opening_snapshot: Optional[pd.DataFrame] = None
+    run_id: str = field(default_factory=lambda: uuid4().hex)
+    input_manifest: Dict[str, Any] = field(default_factory=dict)
+    source_accounting: Dict[str, Any] = field(default_factory=dict)
+    loaded_rows: Dict[str, int] = field(default_factory=dict)
+    report_hashes: Dict[str, str] = field(default_factory=dict)
+    baseline_origin: str = "unresolved"
     report_folder: Optional[Path] = None
     files_to_process: Dict[str, str] = field(default_factory=dict)
     file_dfs: Dict[str, pd.DataFrame] = field(default_factory=dict)
@@ -107,13 +119,13 @@ class SetupStep(PipelineStep):
         return "Setup"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
+        from core.rc_manifest import write_manifest
         ctx.notify("Bắt đầu quy trình đối soát...", progress=0)
-        
-        date_part = ctx.run_time.strftime("N%d.%m.%Y")
-        time_part = ctx.run_time.strftime("%Hh%M")
-        ctx.report_folder = ctx.output_dir / f"Report_{date_part}_{time_part}"
-        ctx.report_folder.mkdir(parents=True, exist_ok=True)
-        
+        stamp = ctx.run_time.strftime("N%d.%m.%Y")
+        slot = f"_{ctx.time_slot}" if ctx.time_slot else ""
+        ctx.report_folder = ctx.output_dir / f"Report_{stamp}{slot}_{datetime.now():%Hh%M%S}_{ctx.run_id[:12]}"
+        ctx.report_folder.mkdir(parents=True, exist_ok=False)
+        write_manifest(ctx, "RUNNING")
         return ctx
 
 
@@ -125,17 +137,28 @@ class FindFilesStep(PipelineStep):
         return "FindFiles"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
-        ctx.notify("Đang tìm kiếm file đầu vào...", progress=5)
-        
         from core_logic import find_input_files_from_dir
-        ctx.files_to_process = find_input_files_from_dir(ctx.input_dir)
-        
-        if not ctx.files_to_process:
-            raise DataLoadError(
-                "Không tìm thấy các file đầu vào cần thiết.",
-                {"input_dir": str(ctx.input_dir)}
-            )
-        
+        from core.rc_manifest import source_manifest
+        ctx.notify("Đang tìm kiếm file đầu vào...", progress=5)
+        ctx.files_to_process = (
+            dict(ctx.selected_files) if ctx.selected_files is not None
+            else find_input_files_from_dir(ctx.input_dir, require_current_stock=False)
+        )
+        from data.data_loader import initialize_source_accounting
+        initialize_source_accounting(ctx.source_accounting, ctx.files_to_process)
+        if 'ton_moi' not in ctx.files_to_process:
+            ctx.source_accounting['ton_moi'] = {
+                'file': None, 'sha256': None, 'status': 'error', 'complete': False,
+                'error': 'MISSING_REQUIRED_SOURCE', 'sheets': [],
+            }
+            raise DataLoadError("Thiếu file TỒN MỚI.")
+        if any(ctx.files_to_process.get(k) for k in ('duplicate_warnings', 'conflict_warnings')):
+            conflicts = {k: ctx.files_to_process[k] for k in ('duplicate_warnings', 'conflict_warnings')
+                         if ctx.files_to_process.get(k)}
+            raise ValidationError("Có nguồn trùng/xung đột; phải chọn lại file trước khi chạy.", conflicts)
+        ctx.input_manifest = source_manifest(
+            ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting,
+        )
         return ctx
 
 
@@ -147,38 +170,39 @@ class HandleMissingTonCuStep(PipelineStep):
         return "HandleMissingTonCu"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
-        if 'ton_cu' in ctx.files_to_process:
-            return ctx  # TON CU file exists, skip
-        
-        ctx.notify("⚠️ CẢNH BÁO: Không tìm thấy file TON CU!", progress=8)
-        
+        from core.rc_integrity import exact_previous_snapshot
+        from core.rc_manifest import verify_saved_snapshot
         from utils.history_db import HistoryDatabase
-        history_db = HistoryDatabase(ctx.output_dir)
-        available_dates = history_db.get_available_dates(limit=1)
-        
-        if available_dates:
-            msg = f"Không tìm thấy file TON CU.\nCó snapshot ngày {available_dates[0]} trong database.\nBạn muốn sử dụng snapshot này làm TON CU?"
-        else:
-            msg = "Không tìm thấy file TON CU và không có snapshot trong database.\nBạn có muốn tiếp tục mà không có TON CU?"
-        
-        if ctx.confirm_missing_ton_cu:
-            user_confirmed = ctx.confirm_missing_ton_cu(msg)
-            if not user_confirmed:
-                raise DataLoadError(
-                    "Người dùng hủy vì thiếu file TON CU.",
-                    {"action": "user_cancelled"}
-                )
-            if available_dates:
-                ctx.ton_cu_from_db = history_db.get_yesterday_as_ton_cu()
-                if ctx.ton_cu_from_db is not None and ctx.ton_cu_from_db.empty:
-                    from datetime import datetime as dt
-                    latest_date = dt.strptime(available_dates[0], '%Y-%m-%d')
-                    ctx.ton_cu_from_db = history_db.get_snapshot_for_date(latest_date)
-                if ctx.ton_cu_from_db is not None:
-                    ctx.notify(f"Đã tải {len(ctx.ton_cu_from_db)} container từ database làm TON CU")
-        else:
-            logging.warning("Thiếu file TON CU, tiếp tục mà không có confirm callback")
-        
+        has_excel = 'ton_cu' in ctx.files_to_process
+        if has_excel:
+            ctx.baseline_origin = 'excel'
+        if ctx.opening_snapshot is not None and not ctx.opening_snapshot.empty:
+            if has_excel:
+                return ctx  # LoadData compares both sources after reading Excel.
+            ctx.ton_cu_from_db = ctx.opening_snapshot.copy()
+            ctx.baseline_origin = 'previous_successful_period'
+            return ctx
+        if not has_excel and ctx.period_start is None:
+            if ctx.confirm_missing_ton_cu is None or not ctx.confirm_missing_ton_cu(
+                    'Thiếu TỒN CŨ. Có muốn dùng snapshot full-day đúng ngày hôm trước không?'):
+                raise DataLoadError('Thiếu TỒN CŨ; không tự suy đoán baseline.')
+        db = HistoryDatabase(ctx.output_dir, read_only=True)
+        snapshot = None
+        if db.supports_snapshot_recovery():
+            snapshot = exact_previous_snapshot(db, ctx.run_time.date(), ctx.time_slot)
+        if snapshot is None or snapshot.empty:
+            if has_excel:
+                return ctx
+            raise DataLoadError('Không có snapshot chính xác của kỳ liền trước; cần file TỒN CŨ.')
+        if not verify_saved_snapshot(db, ctx.run_time.date(), ctx.time_slot, snapshot):
+            if has_excel:
+                return ctx
+            raise DataLoadError('Snapshot kỳ trước chưa có bằng chứng SUCCESS/hash khớp; dùng file TỒN CŨ đã xác minh.')
+        if has_excel:
+            ctx.opening_snapshot = snapshot
+            return ctx
+        ctx.ton_cu_from_db = snapshot
+        ctx.baseline_origin = 'exact_previous_verified_database_snapshot'
         return ctx
 
 
@@ -190,24 +214,28 @@ class LoadDataStep(PipelineStep):
         return "LoadData"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
+        from data.data_loader import load_all_data
+        from core.rc_integrity import snapshot_digest
+        from core.rc_manifest import source_manifest
         ctx.notify("Đang tải và làm sạch dữ liệu...", progress=10)
-        
-        # Try parallel loading first (faster for multiple files)
-        try:
-            from data.parallel_loader import load_all_data_parallel
-            ctx.file_dfs = load_all_data_parallel(
-                ctx.files_to_process, ctx.input_dir, ctx.report_folder
-            )
-            logging.info("Data loaded using parallel loader")
-        except (ImportError, AttributeError, Exception) as e:
-            logging.debug(f"Parallel loader unavailable ({e}), using sequential loader")
-            from data.data_loader import load_all_data
-            ctx.file_dfs = load_all_data(ctx.files_to_process, ctx.input_dir, ctx.report_folder)
-        
-        if ctx.ton_cu_from_db is not None and not ctx.ton_cu_from_db.empty:
-            ctx.file_dfs['ton_cu'] = ctx.ton_cu_from_db
-            logging.info(f"Đã sử dụng {len(ctx.ton_cu_from_db)} container từ database làm TON CU")
-        
+        # Sequential path until safe parallel split/validation parity is proven.
+        ctx.file_dfs = load_all_data(
+            ctx.files_to_process, ctx.input_dir, ctx.report_folder,
+            source_accounting=ctx.source_accounting,
+        )
+        if source_manifest(ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting) != ctx.input_manifest:
+            raise DataLoadError('File nguồn thay đổi trong quá trình đọc.')
+        if ctx.ton_cu_from_db is not None:
+            ctx.file_dfs['ton_cu'] = ctx.ton_cu_from_db.copy()
+        if 'ton_cu' in ctx.files_to_process and ctx.opening_snapshot is not None:
+            prior_digest = snapshot_digest(ctx.opening_snapshot)
+            excel_digest = snapshot_digest(ctx.file_dfs['ton_cu'])
+            if prior_digest != excel_digest:
+                raise ValidationError(
+                    'TỒN CŨ không khớp TỒN MỚI kỳ liền trước (mã hoặc thuộc tính); '
+                    f'cần đối chiếu nguồn. SHA-256 Excel={excel_digest}, kỳ trước={prior_digest}.'
+                )
+        ctx.loaded_rows = {key: len(value) for key, value in ctx.file_dfs.items()}
         return ctx
 
 
@@ -219,37 +247,29 @@ class ValidateDataStep(PipelineStep):
         return "ValidateData"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
-        ctx.notify("Đang kiểm tra chất lượng dữ liệu...", progress=30)
-        
         from data.data_validator import validate_dataframes_structure, validate_dataframes_quality
         from config import REQUIRED_COLUMNS_PER_FILE, DATA_VALIDATION_RULES
-        
+        from core.rc_integrity import validate_and_scope, stock_attribute_issues
+        ctx.notify("Đang kiểm tra chất lượng dữ liệu...", progress=30)
+        ctx.file_dfs = validate_and_scope(
+            ctx.file_dfs, ctx.report_folder, ctx.period_start, ctx.period_end or ctx.run_time,
+            source_accounting=ctx.source_accounting,
+        )
         if not validate_dataframes_structure(ctx.file_dfs, REQUIRED_COLUMNS_PER_FILE):
-            raise ValidationError(
-                "Dữ liệu không đủ cấu trúc tối thiểu.",
-                {"missing_files": [k for k, v in ctx.file_dfs.items() if v.empty]}
-            )
-        
+            raise ValidationError("Dữ liệu không đủ cấu trúc tối thiểu.")
         ctx.quality_warnings = validate_dataframes_quality(ctx.file_dfs, DATA_VALIDATION_RULES)
-        
-        # Check for duplicate files
-        try:
-            from utils.history_db import HistoryDatabase
-            history_db = HistoryDatabase(ctx.output_dir)
-            dup_results = history_db.check_all_files_duplicate(ctx.file_dfs)
-            warnings_found = 0
-            for dup_check in dup_results:
-                if dup_check['warning_level'] == 'warning':
-                    ctx.notify(dup_check['message'])
-                    logging.warning(dup_check['message'])
-                    warnings_found += 1
-                elif dup_check['warning_level'] == 'info':
-                    logging.info(dup_check['message'])
-            if warnings_found > 0:
-                ctx.notify(f"⚠️ Phát hiện {warnings_found} file có thể bị dùng nhầm!")
-        except Exception as e:
-            logging.debug(f"Could not check file duplicates: {e}")
-        
+        ctx.quality_warnings.extend(stock_attribute_issues(ctx.file_dfs))
+        if ctx.period_start is None:
+            ctx.quality_warnings.append('Single mode: chưa có mốc đầu kỳ tường minh; xác minh bộ file nguồn.')
+        from config import Col, INBOUND_KEYS, OUTBOUND_KEYS
+        missing = [key for key in (*INBOUND_KEYS, *OUTBOUND_KEYS) if key not in ctx.file_dfs]
+        if missing:
+            ctx.quality_warnings.append('Nguồn không cung cấp (cần xác nhận không phát sinh): ' + ', '.join(missing))
+        for key in ('ton_cu', 'ton_moi'):
+            required = (Col.FE, Col.ISO, Col.LOCATION)
+            absent = [col for col in required if col not in ctx.file_dfs[key]]
+            if absent:
+                ctx.quality_warnings.append(f'{key}: chưa đủ thuộc tính kiểm tra: {absent}')
         return ctx
 
 
@@ -287,6 +307,12 @@ class CrossCheckStep(PipelineStep):
         
         from core.advanced_checker import perform_simple_reconciliation
         ctx.simple_results = perform_simple_reconciliation(ctx.file_dfs)
+        from core.rc_integrity import verify_inventory_counts
+        verify_inventory_counts(ctx.main_results, ctx.simple_results)
+        from core.rc_integrity import movement_sequence
+        replay = movement_sequence(ctx.file_dfs)
+        if replay['balance'] != ctx.main_results['counts']['ton_ly_thuyet'] or replay['expected'] != (set(ctx.simple_results['khop']) | set(ctx.simple_results['thieu'])):
+            raise ValidationError('Đối soát trạng thái không khớp chuỗi giao dịch.')
         
         return ctx
 
@@ -310,6 +336,8 @@ class AnalyzeStep(PipelineStep):
         
         ctx.notify("Đang chạy kiểm tra lỗi nâng cao...", progress=75)
         ctx.v51_check_results = run_all_duplicate_checks(ctx.file_dfs)
+        if ctx.main_results.get('counts', {}).get('operator_mismatch', 0):
+            ctx.quality_warnings.append('Hãng khai thác giữa tồn lý thuyết và thực tế chưa khớp; cần xác minh.')
         
         return ctx
 
@@ -334,7 +362,7 @@ class SummarizeStep(PipelineStep):
         
         ctx.delta_analysis_result = perform_delta_analysis(
             ctx.current_summary_df.set_index('Hang muc'),
-            config.OUTPUT_DIR,
+            ctx.output_dir,
             ctx.report_folder.name
         )
         
@@ -360,7 +388,9 @@ class BuildResultsStep(PipelineStep):
             "summary_df": ctx.current_summary_df,
             "quality_warnings": ctx.quality_warnings,
             "report_folder": ctx.report_folder,
-            "run_timestamp": ctx.run_time
+            "run_timestamp": ctx.run_time,
+            "time_slot": ctx.time_slot,
+            "run_id": ctx.run_id
         }
         
         return ctx
@@ -374,11 +404,13 @@ class GenerateReportsStep(PipelineStep):
         return "GenerateReports"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
-        ctx.notify("Đang tạo các file báo cáo...", progress=85)
-        
         from reports.report_generator import create_reports
+        from core.rc_manifest import inspect_reports
+        ctx.notify("Đang tạo các file báo cáo...", progress=85)
         create_reports(ctx.final_results)
-        
+        ctx.report_hashes = inspect_reports(ctx.report_folder, ctx.final_results)
+        if ctx.final_results.get('report_errors'):
+            raise ReportGenerationError('Một số báo cáo chưa hoàn tất.', {'errors': ctx.final_results['report_errors']})
         return ctx
 
 
@@ -390,35 +422,26 @@ class NotifyAndSaveStep(PipelineStep):
         return "NotifyAndSave"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
-        ctx.notify("Đang gửi email và lưu kết quả dashboard...", progress=90)
-        
-        from reports.email_notifier import send_report_email
         from core_logic import save_results
-        from utils.cache_utils import save_cache_metadata, get_input_files_hashes
-        
-        send_report_email(ctx.report_folder, ctx.current_summary_df)
-        save_results(ctx.final_results, ctx.output_dir)
-        
-        try:
-            from utils.history_db import HistoryDatabase
-            history_db = HistoryDatabase(ctx.output_dir)
-            history_db.save_run(ctx.final_results)
-            
-            df_ton_moi = ctx.file_dfs.get('ton_moi', pd.DataFrame())
-            if not df_ton_moi.empty:
-                snapshot_count = history_db.save_daily_snapshot(df_ton_moi, ctx.run_time)
-                ctx.notify(f"Đã lưu snapshot {snapshot_count} container...")
-            
-            df_master_log = ctx.main_results.get('master_log', pd.DataFrame())
-            if not df_master_log.empty:
-                trans_count = history_db.save_transactions(df_master_log, ctx.run_time)
-                ctx.notify(f"Đã lưu {trans_count} giao dịch vào lịch sử...")
-            
-            save_cache_metadata(ctx.output_dir, get_input_files_hashes(ctx.input_dir))
-        except Exception as e:
-            logging.warning(f"Could not save to history database: {e}")
-        
-        ctx.notify("Hoàn tất!", progress=100)
+        from utils.history_db import HistoryDatabase
+        from core.rc_publish import prepare_state
+        from config import Col
+        if ctx.period_start is None or ctx.period_end is None:
+            ctx.notify('Chỉ xem trước; không cập nhật lịch sử hoặc kết quả chính thức.', progress=95)
+            return ctx
+        ctx.notify('Chuẩn bị trạng thái mới (chưa công bố)...', progress=90)
+        state_dir = prepare_state(ctx.output_dir, ctx.run_id, HistoryDatabase.DB_FILENAME)
+        history = HistoryDatabase(state_dir, migrate_legacy=True)
+        snapshot = ctx.file_dfs['ton_moi']
+        saved = history.save_daily_snapshot_with_slot(snapshot, ctx.run_time, ctx.time_slot)
+        if saved != len(snapshot):
+            raise ReportGenerationError('Snapshot không lưu đủ số container.')
+        moves = ctx.main_results.get('master_log', pd.DataFrame())
+        if not moves.empty:
+            history.save_transactions(moves[moves[Col.SOURCE_KEY] != 'ton_cu'], ctx.run_time)
+        history.save_run(ctx.final_results)
+        save_results(ctx.final_results, state_dir)
+        ctx.notify('Đã chuẩn bị trạng thái mới; email tự động tắt.', progress=95)
         return ctx
 
 
@@ -466,35 +489,36 @@ class ReconciliationPipeline:
         self.steps: List[PipelineStep] = [cls() for cls in step_classes]
     
     def run(self, ctx: PipelineContext) -> PipelineContext:
-        """
-        Execute all pipeline steps in order.
-        
-        Args:
-            ctx: Initial pipeline context
-            
-        Returns:
-            Final pipeline context with all results
-            
-        Raises:
-            Any exception from a step will abort the pipeline
-        """
-        logging.info(f"Starting ReconciliationPipeline with {len(self.steps)} steps")
-        
-        for i, step in enumerate(self.steps):
+        from core.rc_manifest import write_manifest, data_status
+        from core.rc_publish import publication_lock, publish_state
+        # One writer for the whole workflow; readers continue using the last published state.
+        with publication_lock(ctx.output_dir):
+            for step in self.steps:
+                try:
+                    ctx = step.execute(ctx)
+                except Exception as exc:
+                    logging.exception('Pipeline step %s failed', step.name)
+                    try:
+                        write_manifest(ctx, 'PARTIAL' if step.name in ('GenerateReports', 'NotifyAndSave') else 'FAILED', exc)
+                    except Exception:
+                        logging.exception('Could not write failure manifest')
+                    if isinstance(exc, (DataLoadError, ValidationError, ReconciliationError, ReportGenerationError)):
+                        raise
+                    raise ReconciliationError(f"Pipeline step '{step.name}' failed: {exc}") from exc
             try:
-                logging.info(f"[{i+1}/{len(self.steps)}] Executing step: {step.name}")
-                ctx = step.execute(ctx)
-            except (DataLoadError, ValidationError, ReconciliationError, ReportGenerationError):
-                raise  # Re-raise known exceptions
-            except Exception as e:
-                logging.error(f"Step '{step.name}' failed: {e}", exc_info=True)
-                raise ReconciliationError(
-                    f"Pipeline step '{step.name}' failed: {e}",
-                    {"step": step.name, "error": str(e)}
-                )
-        
-        logging.info("ReconciliationPipeline completed successfully")
-        return ctx
+                if ctx.period_start is None or ctx.period_end is None:
+                    write_manifest(ctx, 'PREVIEW')
+                else:
+                    write_manifest(ctx, 'SUCCESS')
+                    publish_state(ctx.output_dir, ctx.run_id, ctx.report_folder)
+            except Exception as exc:
+                try:
+                    write_manifest(ctx, 'PARTIAL', exc)
+                except Exception:
+                    logging.exception('Could not mark failed publication')
+                raise ReportGenerationError('Không công bố được kết quả mới.') from exc
+            ctx.notify('Đã xử lý: ' + data_status(ctx), progress=100)
+            return ctx
     
     def add_step(self, step: PipelineStep, position: Optional[int] = None):
         """Add a step to the pipeline."""
