@@ -62,7 +62,10 @@ def test_collision_unknown_and_disputed_ownership_are_held_with_source():
     assert ('COLLIDE', 'AMBIGUOUS_CARRIER') in evidence.index
     assert ('UNKNOWN', 'UNKNOWN_CARRIER') in evidence.index
     assert ('DISPUTED', 'CARRIER_CONFLICT') in evidence.index
-    assert evidence.loc[('UNKNOWN', 'UNKNOWN_CARRIER'), 'SourceRow'] == 3
+    unknown = (scope.exceptions[Col.CONTAINER] == 'UNKNOWN') & (
+        scope.exceptions['CarrierHoldReason'] == 'UNKNOWN_CARRIER'
+    )
+    assert scope.exceptions.loc[unknown, 'SourceRow'].tolist() == [3]
 
 
 def test_proven_transfer_preserves_gate_direction_and_source_rows():
