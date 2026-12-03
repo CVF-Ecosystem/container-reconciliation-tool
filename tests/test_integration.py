@@ -119,8 +119,24 @@ class TestEndToEndReconciliation:
                 parallel=False  # Sequential for test stability
             )
             
-            # Verify exports were created
-            assert len(results) >= 0  # May be 0 if no data matches operators
+            assert set(results) == {'VIMC Lines', 'Vinafco'}
+            for carrier, movements, stock in [
+                ('VIMC Lines', [], ['CONT001', 'CONT003']),
+                ('Vinafco', ['CONT004', 'CONT002'], ['CONT004']),
+            ]:
+                stock_path = results[carrier]['ton_bai']
+                assert stock_path.name == f'TON BAI - {carrier} - N12.1.2026.xlsx'
+                with pd.ExcelFile(stock_path) as workbook:
+                    assert workbook.sheet_names == ['TON BAI']
+                assert pd.read_excel(stock_path, sheet_name='TON BAI')['Container'].tolist() == stock
+                movement_path = results[carrier]['bien_dong']
+                if movements:
+                    assert movement_path.name == f'BIEN DONG - {carrier} - N12.1.2026.xlsx'
+                    with pd.ExcelFile(movement_path) as workbook:
+                        assert workbook.sheet_names == ['BIEN DONG']
+                    assert pd.read_excel(movement_path, sheet_name='BIEN DONG')['Số Container'].tolist() == movements
+                else:
+                    assert movement_path is None
     
     def test_email_config_loading(self):
         """Test email configuration loading."""
@@ -261,7 +277,8 @@ class TestPerformance:
         from reports.email_template_exporter import filter_by_operator
         
         filtered = filter_by_operator(large_df, 'VIMC Lines', Col.OPERATOR)
-        assert len(filtered) >= 0
+        assert len(filtered) == 5000
+        assert filtered[Col.CONTAINER].tolist() == [f'CONT{i:06d}' for i in range(5000)]
     
     def test_parallel_export_performance(self):
         """Test parallel export is faster than sequential."""

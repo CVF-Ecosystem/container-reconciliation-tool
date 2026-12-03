@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from datetime import date
 
-from config import Col, OPERATOR_MAPPING
+from config import Col
+from reports.carrier_scope import CarrierRegistry, ScopedCarrierData, build_carrier_scope
 
 
 # === TEMPLATE COLUMNS ===
@@ -187,12 +188,14 @@ TON_BAI_MAPPING = {
 
 def get_operator_list() -> List[str]:
     """Lấy danh sách các hãng tàu từ config."""
-    return list(OPERATOR_MAPPING.keys())
+    return list(CarrierRegistry().profiles)
 
 
 def get_operator_codes(operator_name: str) -> List[str]:
     """Lấy danh sách mã hãng tàu cho một tên hãng."""
-    return OPERATOR_MAPPING.get(operator_name, [operator_name])
+    registry = CarrierRegistry()
+    profile = registry.profiles.get(registry.resolve(operator_name))
+    return list(profile.aliases) if profile is not None else []
 
 
 def _create_empty_template(columns: List[str]) -> pd.DataFrame:
@@ -217,12 +220,14 @@ def _map_to_template(df: pd.DataFrame, column_mapping: Dict[str, str],
         return _create_empty_template(template_columns)
     
     # Tạo DataFrame mới với tất cả cột template
-    result = pd.DataFrame(columns=template_columns)
+    result = pd.DataFrame(index=range(len(df)), columns=template_columns)
     
     # Copy data từ các cột có mapping
     for internal_col, template_col in column_mapping.items():
         if internal_col in df.columns and template_col in template_columns:
-            result[template_col] = df[internal_col].values if len(df) > 0 else []
+            values = df[internal_col].reset_index(drop=True).astype('object')
+            values = values.mask(values.astype('string').str.strip().eq('').fillna(False))
+            result[template_col] = result[template_col].where(result[template_col].notna(), values)
     
     # Đảm bảo giữ đúng thứ tự cột
     result = result.reindex(columns=template_columns)
@@ -258,14 +263,16 @@ def filter_by_operator(df: pd.DataFrame, operator_name: str,
     if operator_col is None or operator_col not in df.columns:
         raise ValueError("Không tìm thấy cột hãng; từ chối xuất dữ liệu để tránh lộ chéo hãng.")
     
-    # Lấy danh sách mã của hãng
-    operator_codes = get_operator_codes(operator_name)
-    
-    # Lọc
-    normalized = df[operator_col].astype('string').str.strip().str.upper()
-    accepted = {str(code).strip().upper() for code in operator_codes} | {str(operator_name).strip().upper()}
-    mask = normalized.isin(accepted)
-    return df[mask].copy()
+    registry = CarrierRegistry()
+    requested = registry.resolve(operator_name)
+    if requested is None:
+        return df.iloc[:0].copy()
+    carriers = df[operator_col].map(registry.resolve)
+    mask = carriers.eq(requested)
+    if Col.CONTAINER in df:
+        claim_counts = carriers.fillna('').groupby(df[Col.CONTAINER]).transform('nunique')
+        mask &= claim_counts.eq(1)
+    return df.loc[mask].copy()
 
 
 def filter_gate_only(df: pd.DataFrame) -> pd.DataFrame:
@@ -392,14 +399,15 @@ def filter_incoming_containers(
     ]
     
     # Kiểm tra container có phương án incoming
-    mask_phuong_an = df_gate_in[Col.PHUONG_AN].str.upper().str.contains(
+    mask_phuong_an = df_gate_in[Col.PHUONG_AN].astype('string').str.upper().str.contains(
         '|'.join(incoming_phuong_an), na=False
     )
     
     # Container chưa có giờ vào bãi (Incoming)
     mask_no_cont_time = pd.Series([True] * len(df_gate_in), index=df_gate_in.index)
     if Col.CONT_VAO_BAI in df_gate_in.columns:
-        mask_no_cont_time = df_gate_in[Col.CONT_VAO_BAI].isna()
+        completion = df_gate_in[Col.CONT_VAO_BAI].astype('string').fillna('').str.strip()
+        mask_no_cont_time = completion.eq('')
     
     # Incoming = có phương án hạ nhưng chưa có giờ vào bãi
     mask_incoming = mask_phuong_an & mask_no_cont_time
@@ -410,6 +418,42 @@ def filter_incoming_containers(
         logging.info(f"[Incoming] Tìm thấy {len(df_incoming)} container Incoming (chưa hạ bãi)")
     
     return df_incoming
+
+
+def _stock_template_sheets(closing, opening, gate_in, gate_out):
+    stacking = filter_stacking_containers(closing, opening, gate_in, gate_out)
+    incoming = filter_incoming_containers(gate_in)
+    excluded = set(stacking.get(Col.CONTAINER, ())) | set(incoming.get(Col.CONTAINER, ()))
+    main = closing.loc[~closing[Col.CONTAINER].isin(excluded)]
+    sheets = {'TON BAI': _map_to_template(main, TON_BAI_MAPPING, TON_BAI_COLUMNS)}
+    if not stacking.empty:
+        sheets['Stacking'] = _map_to_template(stacking, TON_BAI_MAPPING, TON_BAI_COLUMNS)
+    if not incoming.empty:
+        sheets['Incoming'] = _map_to_template(incoming, BIEN_DONG_MAPPING, BIEN_DONG_COLUMNS)
+    return sheets
+
+
+def prepare_carrier_email_workbooks(carrier: ScopedCarrierData, date_str: str):
+    """Apply the existing template layout after ownership and event linkage are settled."""
+    workbooks = {}
+    name = carrier.profile.name
+    if not carrier.gate_movements.empty:
+        workbooks[f'BIEN DONG - {name} - {date_str}.xlsx'] = {
+            'BIEN DONG': _map_to_template(carrier.gate_movements, BIEN_DONG_MAPPING, BIEN_DONG_COLUMNS)
+        }
+    if not carrier.closing.empty:
+        workbooks[f'TON BAI - {name} - {date_str}.xlsx'] = _stock_template_sheets(
+            carrier.closing, carrier.opening, carrier.gate_in, carrier.gate_out
+        )
+    return workbooks
+
+
+def write_template_workbook(path, sheets):
+    with pd.ExcelWriter(path, engine='xlsxwriter', engine_kwargs={'options': {
+        'strings_to_formulas': False, 'strings_to_urls': False
+    }}) as writer:
+        for name, frame in sheets.items():
+            write_text_excel(frame, writer, sheet_name=name)
 
 
 def export_ton_bai_for_operator_v55(
@@ -449,51 +493,11 @@ def export_ton_bai_for_operator_v55(
         df_gate_in_filtered = filter_by_operator(df_gate_in, operator_name) if df_gate_in is not None else pd.DataFrame()
         df_gate_out_filtered = filter_by_operator(df_gate_out, operator_name) if df_gate_out is not None else pd.DataFrame()
         
-        # Lọc container Stacking
-        df_stacking = filter_stacking_containers(
-            df_filtered, df_ton_cu_filtered, df_gate_in_filtered, df_gate_out_filtered
-        )
-        
-        # Lọc container Incoming
-        df_incoming = filter_incoming_containers(df_gate_in_filtered)
-        
-        # Loại bỏ Stacking và Incoming khỏi TON BAI chính
-        set_exclude = set()
-        if not df_stacking.empty and Col.CONTAINER in df_stacking.columns:
-            set_exclude.update(df_stacking[Col.CONTAINER].tolist())
-        if not df_incoming.empty and Col.CONTAINER in df_incoming.columns:
-            set_exclude.update(df_incoming[Col.CONTAINER].tolist())
-        
-        if set_exclude:
-            df_main = df_filtered[~df_filtered[Col.CONTAINER].isin(set_exclude)].copy()
-            logging.info(f"[{operator_name}] Tách riêng {len(set_exclude)} container Stacking/Incoming")
-        else:
-            df_main = df_filtered
-        
-        # Map sang template
-        df_main_template = _map_to_template(df_main, TON_BAI_MAPPING, TON_BAI_COLUMNS)
-        df_stacking_template = _map_to_template(df_stacking, TON_BAI_MAPPING, TON_BAI_COLUMNS) if not df_stacking.empty else pd.DataFrame()
-        df_incoming_template = _map_to_template(df_incoming, BIEN_DONG_MAPPING, BIEN_DONG_COLUMNS) if not df_incoming.empty else pd.DataFrame()
-        
-        # Tạo tên file
-        filename = f"TON BAI - {operator_name} - {date_str}.xlsx"
-        filepath = output_dir / filename
-        
-        # Xuất file với nhiều sheet
-        with pd.ExcelWriter(filepath, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
-            # Sheet 1: TON BAI chính (đã loại Stacking/Incoming)
-            df_main_template.to_excel(writer, sheet_name='TON BAI', index=False)
-            
-            # Sheet 2: Stacking (nếu có)
-            if not df_stacking_template.empty:
-                df_stacking_template.to_excel(writer, sheet_name='Stacking', index=False)
-            
-            # Sheet 3: Incoming (nếu có)
-            if not df_incoming_template.empty:
-                df_incoming_template.to_excel(writer, sheet_name='Incoming', index=False)
-        
-        logging.info(f"✅ Đã xuất: {filename} ({len(df_main)} main, {len(df_stacking)} stacking, {len(df_incoming)} incoming)")
-        
+        sheets = _stock_template_sheets(df_filtered, df_ton_cu_filtered, df_gate_in_filtered, df_gate_out_filtered)
+        filepath = output_dir / f"TON BAI - {operator_name} - {date_str}.xlsx"
+        write_template_workbook(filepath, sheets)
+        logging.info("Đã xuất: %s (%d dòng tồn)", filepath.name, len(df_filtered))
+
         return filepath
         
     except Exception as e:
@@ -544,6 +548,16 @@ def export_ton_bai_for_operator(
         logging.error(f"Lỗi xuất TON BAI cho {operator_name}: {e}")
         return None
 
+
+def _legacy_carrier_columns(frame):
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=[Col.CONTAINER, Col.OPERATOR])
+    if Col.OPERATOR not in frame:
+        for name in ('Hãng KT', 'Lines'):
+            if name in frame:
+                return frame.assign(**{Col.OPERATOR: frame[name]})
+    return frame
+
 def export_all_operators(
     df_bien_dong: pd.DataFrame,
     df_ton_bai: pd.DataFrame,
@@ -580,8 +594,9 @@ def export_all_operators(
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     
+    registry = CarrierRegistry()
     if operators is None:
-        operators = get_operator_list()
+        operators = list(registry.profiles)
     
     results = {}
     output_dir = Path(output_dir)
@@ -594,25 +609,43 @@ def export_all_operators(
     use_v55 = enable_stacking_incoming_filter and (df_ton_cu is not None or df_gate_in is not None)
     if use_v55:
         logging.info("[V5.5] Bật chế độ tách riêng Stacking/Incoming containers")
+
+    movements = _legacy_carrier_columns(filter_gate_only(df_bien_dong))
+    data = {
+        'ton_cu': _legacy_carrier_columns(df_ton_cu),
+        'ton_moi': _legacy_carrier_columns(df_ton_bai),
+    }
+    for key, raw in (('gate_in', df_gate_in), ('gate_out', df_gate_out)):
+        if raw is None and Col.SOURCE_KEY in movements:
+            raw = movements.loc[movements[Col.SOURCE_KEY].eq(key)]
+        data[key] = _legacy_carrier_columns(raw)
+    scope = build_carrier_scope(data, registry=registry, legacy_claims=movements, allow_incomplete_movements=True)
+    held = scope.exceptions[Col.CONTAINER]
+    movements = movements.loc[~movements[Col.CONTAINER].isin(held)]
+    movement_carriers = movements[Col.OPERATOR].map(registry.resolve)
     
     def export_single_operator(operator):
         """Export cho một operator."""
+        name = registry.resolve(operator)
+        if name is None:
+            return operator, None, None
+        carrier = scope.carriers[name]
         bien_dong_path = export_bien_dong_for_operator(
-            df_bien_dong, operator, date_str, output_dir
+            movements.loc[movement_carriers.eq(name)], operator, date_str, output_dir
         )
         
         if use_v55:
             # V5.5: Sử dụng function mới với Stacking/Incoming filtering
             ton_bai_path = export_ton_bai_for_operator_v55(
-                df_ton_bai, operator, date_str, output_dir,
-                df_ton_cu=df_ton_cu,
-                df_gate_in=df_gate_in,
-                df_gate_out=df_gate_out
+                carrier.closing, operator, date_str, output_dir,
+                df_ton_cu=carrier.opening,
+                df_gate_in=carrier.gate_in,
+                df_gate_out=carrier.gate_out
             )
         else:
             # Legacy: Không tách Stacking/Incoming
             ton_bai_path = export_ton_bai_for_operator(
-                df_ton_bai, operator, date_str, output_dir
+                carrier.closing, operator, date_str, output_dir
             )
         return operator, bien_dong_path, ton_bai_path
     

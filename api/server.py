@@ -14,16 +14,14 @@ Run with: uvicorn api.server:app --reload --port 8000
 
 import logging
 import os
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any
-from enum import Enum
 
 try:
-    from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, UploadFile, File, Depends
+    from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Depends
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import FileResponse, JSONResponse
+    from fastapi.responses import FileResponse
     from pydantic import BaseModel, Field
     FASTAPI_AVAILABLE = True
 except ImportError:
@@ -32,7 +30,7 @@ except ImportError:
 
 if FASTAPI_AVAILABLE:
     from api.auth_middleware import auth_router, check_rate_limit, require_permission
-    from utils.auth import Permission
+    from utils.auth import Permission, Role, User
 
     try:
         import python_multipart  # noqa: F401
@@ -63,8 +61,8 @@ if FASTAPI_AVAILABLE:
         
     class CompareRequest(BaseModel):
         """Request model for file comparison."""
-        file1_path: str
-        file2_path: str
+        file1_path: str = Field(..., description="Workbook identifier from the input or output file list")
+        file2_path: str = Field(..., description="Workbook identifier from the input or output file list")
         container_column: str = "Số Container"
         
     class CompareResponse(BaseModel):
@@ -192,89 +190,130 @@ if FASTAPI_AVAILABLE:
             Depends(require_permission(Permission.RUN_RECONCILIATION)),
         ],
     )
-    async def run_reconciliation(
-        request: ReconciliationRequest,
-        background_tasks: BackgroundTasks
+    async def run_reconciliation(request: ReconciliationRequest):
+        """Reject reconciliation submissions until exact-period jobs are supported."""
+        raise HTTPException(
+            status_code=503,
+            detail="RC2: API reconciliation disabled pending date/slot/task isolation acceptance; use desktop/batch.",
+        )
+
+    @app.get("/tasks/{task_id}", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit)])
+    async def get_task_status(
+        task_id: str, user: User = Depends(require_permission(Permission.VIEW_REPORTS)),
     ):
-        """
-        Submit a container inventory reconciliation job (async).
-        
-        Returns immediately with a task_id. Use GET /tasks/{task_id} to check status.
-        """
-        global _last_reconciliation
-        raise HTTPException(status_code=503, detail="RC2: API reconciliation disabled pending date/slot/task isolation acceptance; use desktop/batch.")
-        
-        try:
-            from config import INPUT_DIR, OUTPUT_DIR
-            from utils.task_queue import get_task_queue
-            
-            task_queue = get_task_queue()
-            task_id = task_queue.submit_reconciliation(
-                input_dir=INPUT_DIR,
-                output_dir=OUTPUT_DIR
-            )
-            
-            _last_reconciliation = datetime.now()
-            
-            return ReconciliationResponse(
-                success=True,
-                message=f"Reconciliation job submitted. Track with GET /tasks/{task_id}",
-                date=request.date,
-                summary={"task_id": task_id},
-                report_path=None,
-                elapsed_ms=0
-            )
-            
-        except FileNotFoundError as e:
-            raise HTTPException(status_code=404, detail=f"Data files not found: {e}")
-        except Exception as e:
-            logging.error(f"Reconciliation submission failed: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
-    
-    
-    @app.get("/tasks/{task_id}", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
-    async def get_task_status(task_id: str):
-        """
-        Get status of a submitted reconciliation task.
-        
-        Returns task status, progress (0-100), and result when complete.
-        """
+        """Read a legacy task through the administrator role."""
+        if user.role is not Role.ADMIN:
+            raise HTTPException(status_code=404, detail="Task not found")
+
         from utils.task_queue import get_task_queue
-        
-        task_queue = get_task_queue()
-        task = task_queue.get_task_status(task_id)
-        
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-        
+
+        task = get_task_queue().get_task_status(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
         return task.to_dict()
-    
-    
-    @app.get("/tasks", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
-    async def list_tasks(limit: int = Query(20, ge=1, le=100)):
-        """List recent reconciliation tasks."""
+
+    @app.get("/tasks", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit)])
+    async def list_tasks(
+        limit: int = Query(20, ge=1, le=100),
+        user: User = Depends(require_permission(Permission.VIEW_REPORTS)),
+    ):
+        """List visible tasks. The current queue only has records without owners."""
+        if user.role is not Role.ADMIN:
+            return {"tasks": []}
+
         from utils.task_queue import get_task_queue
-        
-        task_queue = get_task_queue()
-        return {"tasks": task_queue.list_tasks(limit=limit)}
-    
-    
-    @app.delete("/tasks/{task_id}", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.RUN_RECONCILIATION))])
-    async def cancel_task(task_id: str):
-        """Cancel a pending reconciliation task."""
+
+        queue = get_task_queue()
+        if not hasattr(queue, "list_tasks"):
+            raise HTTPException(status_code=503, detail="Task listing is unavailable")
+        return {"tasks": queue.list_tasks(limit=limit)}
+
+    @app.delete("/tasks/{task_id}", tags=["Reconciliation"], dependencies=[Depends(check_rate_limit)])
+    async def cancel_task(
+        task_id: str, user: User = Depends(require_permission(Permission.RUN_RECONCILIATION)),
+    ):
+        """Cancel a pending legacy task through the administrator role."""
+        if user.role is not Role.ADMIN:
+            raise HTTPException(status_code=404, detail="Task not found")
+
         from utils.task_queue import get_task_queue
-        
-        task_queue = get_task_queue()
-        cancelled = task_queue.cancel_task(task_id)
-        
-        if not cancelled:
+
+        queue = get_task_queue()
+        if not hasattr(queue, "cancel_task"):
+            raise HTTPException(status_code=503, detail="Task cancellation is unavailable")
+        if not queue.cancel_task(task_id):
             raise HTTPException(
                 status_code=400,
-                detail=f"Task {task_id} cannot be cancelled (not found or already running)"
+                detail="Task cannot be cancelled (missing or no longer pending)",
             )
-        
         return {"message": f"Task {task_id} cancelled"}
-    
+
+    def published_run():
+        """Resolve the one publication shared by authorized internal readers."""
+        from config import OUTPUT_DIR
+        from core.rc_publish import current_publication
+
+        try:
+            publication = current_publication(OUTPUT_DIR)
+            if publication is not None and not isinstance(publication.manifest.get("reports", {}), dict):
+                raise ValueError("Invalid published workbook inventory")
+            return publication
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+            logging.exception("Could not read the current publication")
+            raise HTTPException(status_code=503, detail="Current publication unavailable")
+
+    def spreadsheet_path(root: Path, name: str, extensions: set[str]) -> Path:
+        """Resolve a file identifier inside its configured local root."""
+        relative = Path(name)
+        if (
+            relative.anchor or relative.as_posix() != name or ".." in relative.parts
+            or ":" in name or Path(name).name.startswith("~$")
+        ):
+            raise HTTPException(status_code=404, detail="Workbook not found")
+        base = root.resolve()
+        path = (base / relative).resolve()
+        if not path.is_relative_to(base) or path.suffix.lower() not in extensions or not path.is_file():
+            raise HTTPException(status_code=404, detail="Workbook not found")
+        return path
+
+    def published_workbook(publication, file_id: str) -> Path:
+        """Open only workbook identities recorded by this publication."""
+        from core.rc_manifest import sha256
+
+        run_id, separator, name = file_id.partition("/")
+        if publication is None or not separator or run_id != publication.run_id:
+            raise HTTPException(status_code=404, detail="Published workbook not found")
+        expected_hash = publication.manifest.get("reports", {}).get(name)
+        if not expected_hash:
+            raise HTTPException(status_code=404, detail="Published workbook not found")
+        try:
+            path = spreadsheet_path(publication.report_folder, name, {".xlsx"})
+            if sha256(path) != expected_hash:
+                raise HTTPException(status_code=409, detail="Published workbook changed")
+            return path
+        except OSError:
+            logging.exception("Could not read a published workbook")
+            raise HTTPException(status_code=503, detail="Published workbook unavailable")
+
+    def file_info(path: Path, file_id: str) -> FileInfo:
+        stat = path.stat()
+        return FileInfo(
+            name=path.name,
+            path=file_id,
+            size_bytes=stat.st_size,
+            modified=datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        )
+
+    def report_date(date: str):
+        for pattern in ("%Y-%m-%d", "%d.%m.%Y", "%d%m%Y"):
+            try:
+                value = datetime.strptime(date, pattern)
+            except ValueError:
+                continue
+            if value.strftime(pattern) == date:
+                return value.date()
+        raise HTTPException(status_code=422, detail="Use YYYY-MM-DD, DD.MM.YYYY, or DDMMYYYY")
+
     @app.post("/compare", response_model=CompareResponse, tags=["Reconciliation"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.EXPORT_DATA))])
     async def compare_files(request: CompareRequest):
         """
@@ -285,86 +324,77 @@ if FASTAPI_AVAILABLE:
         - Only in file 2
         - In both files
         """
+        from zipfile import BadZipFile
+
+        from openpyxl.utils.exceptions import InvalidFileException
+
+        from config import INPUT_DIR
+        from utils.file_comparator import FileComparator
+
+        if request.container_column != "Số Container":
+            raise HTTPException(status_code=422, detail="Custom container-column override not supported in RC2")
+
+        file_ids = [request.file1_path.partition("/"), request.file2_path.partition("/")]
+        if any(not separator or scope not in {"input", "output"} for scope, separator, _ in file_ids):
+            raise HTTPException(status_code=404, detail="Workbook identifier not found")
+        publication = published_run() if any(scope == "output" for scope, _, _ in file_ids) else None
+
         try:
-            from utils.file_comparator import FileComparator
-            
-            from config import INPUT_DIR, OUTPUT_DIR
-            paths = [Path(request.file1_path).resolve(), Path(request.file2_path).resolve()]
-            if any(not any(p.is_relative_to(Path(root).resolve()) for root in (INPUT_DIR, OUTPUT_DIR)) for p in paths):
-                raise HTTPException(status_code=403, detail="Only configured input/output paths are allowed")
-            if any(p.suffix.lower() not in {".xlsx", ".xlsm"} for p in paths):
-                raise HTTPException(status_code=400, detail="Only Excel files are supported")
-            if request.container_column != "Số Container":
-                raise HTTPException(status_code=422, detail="Custom container-column override not supported in RC2")
+            paths = [
+                spreadsheet_path(Path(INPUT_DIR), name, {".xlsx", ".xlsm", ".xls"})
+                if scope == "input" else published_workbook(publication, name)
+                for scope, _, name in file_ids
+            ]
+            if any(path.suffix.lower() == ".xls" for path in paths):
+                raise HTTPException(status_code=422, detail="Comparison requires XLSX or XLSM workbooks")
             comparator = FileComparator()
             comparator.load_files(str(paths[0]), str(paths[1]))
             result = comparator.compare()
-            
-            return CompareResponse(
-                success=True,
-                message="Comparison completed",
-                only_in_file1=result['summary']['only_in_file1_count'],
-                only_in_file2=result['summary']['only_in_file2_count'],
-                in_both=result['summary']['matching_count'],
-                details=result
-            )
-            
-        except HTTPException:
-            raise
-        except FileNotFoundError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except Exception as e:
-            logging.error(f"Comparison failed: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
-    
-    
+        except (OSError, ValueError, BadZipFile, InvalidFileException):
+            logging.exception("Comparison could not load the requested workbooks")
+            raise HTTPException(status_code=422, detail="Could not compare the selected workbooks")
+
+        return CompareResponse(
+            success=True,
+            message="Comparison completed",
+            only_in_file1=result["summary"]["only_in_file1_count"],
+            only_in_file2=result["summary"]["only_in_file2_count"],
+            in_both=result["summary"]["matching_count"],
+            details=result,
+        )
+
     # ============ FILE MANAGEMENT ENDPOINTS ============
-    
+
     @app.get("/files/input", response_model=List[FileInfo], tags=["Files"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
     async def list_input_files():
-        """List all files in the input directory."""
+        """List configured shared input workbooks using API file identifiers."""
         from config import INPUT_DIR
-        
+
+        base = Path(INPUT_DIR).resolve()
         files = []
-        input_path = Path(INPUT_DIR)
-        
-        if input_path.exists():
-            for f in input_path.rglob("*.xlsx"):
-                stat = f.stat()
-                files.append(FileInfo(
-                    name=f.name,
-                    path=str(f),
-                    size_bytes=stat.st_size,
-                    modified=datetime.fromtimestamp(stat.st_mtime).isoformat()
-                ))
-        
+        for path in sorted(base.rglob("*")):
+            if path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"} or path.name.startswith("~$"):
+                continue
+            resolved = path.resolve()
+            if resolved.is_relative_to(base) and resolved.is_file():
+                files.append(file_info(path, f"input/{path.relative_to(base).as_posix()}"))
         return files
-    
+
     @app.get("/files/output", response_model=List[FileInfo], tags=["Files"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
-    async def list_output_files(
-        date: Optional[str] = Query(None, description="Filter by date (DD.MM.YYYY)")
-    ):
-        """List generated output/report files."""
-        from config import OUTPUT_DIR
-        
+    async def list_output_files(date: Optional[str] = Query(None, description="Filter the shared publication by business date")):
+        """List the verified workbooks of the current shared publication."""
+        requested_date = report_date(date) if date is not None else None
+        publication = published_run()
+        if publication is None:
+            return []
+        if requested_date is not None and requested_date != publication_date(publication):
+            return []
         files = []
-        output_path = Path(OUTPUT_DIR)
-        
-        if output_path.exists():
-            pattern = f"*{date}*" if date else "*"
-            for folder in output_path.iterdir():
-                if folder.is_dir() and (date is None or date in folder.name):
-                    for f in folder.rglob("*.xlsx"):
-                        stat = f.stat()
-                        files.append(FileInfo(
-                            name=f.name,
-                            path=str(f),
-                            size_bytes=stat.st_size,
-                            modified=datetime.fromtimestamp(stat.st_mtime).isoformat()
-                        ))
-        
+        for name in sorted(publication.manifest.get("reports", {})):
+            file_id = f"{publication.run_id}/{name}"
+            files.append(file_info(published_workbook(publication, file_id), f"output/{file_id}"))
         return files
-    
+
     if MULTIPART_AVAILABLE:
         @app.post(
             "/files/upload",
@@ -414,12 +444,14 @@ if FASTAPI_AVAILABLE:
                 if suffix == ".xls" and not contents.startswith(b"\xd0\xcf\x11\xe0"):
                     raise HTTPException(status_code=400, detail="Invalid XLS file signature")
 
-                with open(file_path, 'wb') as f:
+                with open(file_path, "xb") as f:
                     f.write(contents)
 
-                return {"message": "File uploaded successfully", "path": str(file_path)}
+                return {"message": "File uploaded successfully", "path": f"input/{filename}"}
             except HTTPException:
                 raise
+            except FileExistsError:
+                raise HTTPException(status_code=409, detail="File already exists")
             except Exception as e:
                 raise HTTPException(status_code=500, detail=str(e))
     else:
@@ -439,36 +471,18 @@ if FASTAPI_AVAILABLE:
     
     @app.get("/files/download/{file_path:path}", tags=["Files"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.EXPORT_DATA))])
     async def download_file(file_path: str):
-        """Download a report file (chỉ cho phép tải file trong OUTPUT_DIR)."""
-        from config import OUTPUT_DIR
-        
-        path = Path(file_path).resolve()
-        allowed_base = Path(OUTPUT_DIR).resolve()
-        
-        # Bảo vệ path traversal: chỉ cho phép file trong OUTPUT_DIR
-        try:
-            path.relative_to(allowed_base)
-        except ValueError:
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied: file must be within the output directory"
-            )
-        
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="File not found")
-        
-        if not path.is_file() or path.suffix.lower() != ".xlsx":
-            raise HTTPException(status_code=400, detail="Only Excel report files are allowed")
-        
+        """Download a verified workbook by the identifier from the output list."""
+        if not file_path.startswith("output/"):
+            raise HTTPException(status_code=404, detail="Published workbook not found")
+        path = published_workbook(published_run(), file_path.removeprefix("output/"))
         return FileResponse(
-            path=str(path),
+            path=path,
             filename=path.name,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-    
-    
+
     # ============ REPORT ENDPOINTS ============
-    
+
     @app.post(
         "/reports/generate",
         tags=["Reports"],
@@ -477,110 +491,50 @@ if FASTAPI_AVAILABLE:
             Depends(require_permission(Permission.EXPORT_DATA)),
         ],
     )
-    async def generate_report(request: ReportRequest, background_tasks: BackgroundTasks):
-        """
-        Generate a report for the specified date.
-        
-        Supports formats: excel, pdf, json
-        """
+    async def generate_report(request: ReportRequest):
+        """Reject generation until exact-period report creation is supported."""
+        raise HTTPException(
+            status_code=503,
+            detail="RC2: API report generation disabled pending exact-period acceptance.",
+        )
+
+    def publication_date(publication):
         try:
-            raise HTTPException(status_code=503, detail="RC2: API report generation disabled pending exact-period acceptance.")
-            from core_logic import load_result_metadata, load_results
-            from reports.report_generator import create_reports
-            from config import OUTPUT_DIR
+            return datetime.fromisoformat(publication.manifest["business_timestamp"]).date()
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=503, detail="Published business date unavailable")
 
-            metadata = load_result_metadata(Path(OUTPUT_DIR))
-
-            if request.format == "json":
-                if not metadata:
-                    raise HTTPException(
-                        status_code=404,
-                        detail="No reconciliation result metadata found. Run /reconcile first."
-                    )
-
-                output_path = Path(OUTPUT_DIR) / f"Report_{request.date.replace('.', '')}"
-                output_path.mkdir(parents=True, exist_ok=True)
-                json_path = output_path / "summary.json"
-                import json
-                with open(json_path, "w", encoding="utf-8") as f:
-                    json.dump(metadata.get("summary", []), f, ensure_ascii=False, indent=2)
-
-                return {
-                    "success": True,
-                    "message": "Report generated",
-                    "path": str(json_path)
-                }
-
-            app_mode = os.getenv("APP_MODE", "").lower()
-            if app_mode in {"api-server", "api_server", "server"}:
-                report_folder = Path(metadata["report_folder"]) if metadata and metadata.get("report_folder") else None
-                if report_folder and report_folder.exists():
-                    return {
-                        "success": True,
-                        "message": "Existing report folder returned; pickle loading is disabled in server mode",
-                        "path": str(report_folder),
-                    }
-                raise HTTPException(
-                    status_code=404,
-                    detail="No report folder found. Run /reconcile first."
-                )
-            
-            # Tải kết quả đã lưu
-            results = load_results(Path(OUTPUT_DIR))
-            if not results:
-                raise HTTPException(
-                    status_code=404,
-                    detail="No reconciliation results found. Run /reconcile first."
-                )
-            
-            output_path = Path(OUTPUT_DIR) / f"Report_{request.date.replace('.', '')}"
-            output_path.mkdir(parents=True, exist_ok=True)
-            
-            if request.format == "excel":
-                # Cập nhật report_folder trong results và tạo báo cáo
-                results["report_folder"] = output_path
-                create_reports(results)
-                report_path = output_path
-            else:
-                raise HTTPException(status_code=400, detail=f"Unsupported format: {request.format}")
-            
-            return {
-                "success": True,
-                "message": "Report generated",
-                "path": str(report_path) if report_path else None
-            }
-            
-        except HTTPException:
-            raise
-        except Exception as e:
-            logging.error(f"Report generation failed: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
-    
     @app.get("/reports/summary/{date}", tags=["Reports"], dependencies=[Depends(check_rate_limit), Depends(require_permission(Permission.VIEW_REPORTS))])
-    async def get_summary(date: str):
-        """Get reconciliation summary for a specific date."""
-        try:
-            from config import OUTPUT_DIR
-            import json
-            
-            output_path = Path(OUTPUT_DIR)
-            
-            # Find matching report folder
-            for folder in output_path.iterdir():
-                if folder.is_dir() and date.replace('.', '') in folder.name:
-                    summary_file = folder / "summary.json"
-                    if summary_file.exists():
-                        with open(summary_file) as f:
-                            return json.load(f)
-            
-            raise HTTPException(status_code=404, detail=f"No summary found for date {date}")
-            
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-    
-    
+    async def get_summary(
+        date: str,
+        time_slot: Optional[str] = None,
+        run_id: Optional[str] = None,
+        format: str = Query("json", description="Published counts are available in JSON"),
+    ):
+        """Read JSON counts for the exact business date and shift of the shared publication."""
+        if format != "json":
+            raise HTTPException(status_code=422, detail="Published summaries are available in JSON only")
+        requested_date = report_date(date)
+        publication = published_run()
+        if publication is None or requested_date != publication_date(publication):
+            raise HTTPException(status_code=404, detail="No matching published report")
+        if run_id is not None and publication.run_id != run_id:
+            raise HTTPException(status_code=404, detail="No matching published report")
+        manifest = publication.manifest
+        if manifest.get("time_slot") != time_slot:
+            raise HTTPException(status_code=404, detail="No matching published report for the requested shift")
+        if not manifest.get("period_start") or not manifest.get("period_end") or "counts" not in manifest:
+            raise HTTPException(status_code=503, detail="Published summary unavailable")
+        return {
+            "run_id": publication.run_id,
+            "date": requested_date.isoformat(),
+            "period_start": manifest["period_start"],
+            "period_end": manifest["period_end"],
+            "time_slot": time_slot,
+            "format": "json",
+            "summary": manifest["counts"],
+        }
+
     # ============ AUDIT ENDPOINTS ============
     
     @app.get(

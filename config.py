@@ -68,9 +68,9 @@ def load_mapping_config():
         "ton_moi": [[Col.CONTAINER], [Col.OPERATOR]]
     }
     default_operators = {
-        "VIMC Lines": ["VMC"],
-        "Vinafco": ["VFC"],
-        "Vosco": ["VOC", "VOSCO"],
+        "VIMC Lines": ["VMC", "SVM", "VLC"],
+        "Vinafco": ["VFC", "SVF"],
+        "Vosco": ["VOC", "SVC", "VOSCO"],
     }
     
     if not MAPPING_CONFIG_FILE.exists():
@@ -86,6 +86,15 @@ def load_mapping_config():
         return default_required, default_operators
 
 REQUIRED_COLUMNS_PER_FILE, OPERATOR_MAPPING = load_mapping_config()
+
+CARRIER_TIME_POLICY_DEFAULTS = {
+    'VIMC Lines': {
+        'mode': 'split',
+        'ca_sang': {'from': '15:00', 'to': '08:00', 'cross_day': True},
+        'ca_chieu': {'from': '08:00', 'to': '15:00', 'cross_day': False},
+        'description': 'Ca sáng 15h hôm trước đến 8h, ca chiều 8h đến 15h.',
+    },
+}
 
 # --- VALIDATION 2: CHẤT LƯỢNG CHUYÊN SÂU (Nghiêm ngặt) ---
 DATA_VALIDATION_RULES = {
@@ -175,29 +184,36 @@ class MainResultKeys:
 # Ưu tiên đọc từ Environment Variables (an toàn hơn INI file)
 # INI file chỉ dùng làm fallback cho các setting không nhạy cảm (smtp_server, port, v.v.)
 ini_path = BASE_DIR / "gui_settings.ini"
+SMTP_PASSWORD_OPTIONS = ("sender_password", "smtp_password")
 email_config = {}
 if ini_path.exists():
     try:
-        parser = configparser.ConfigParser()
-        parser.read(ini_path)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(ini_path, encoding="utf-8")
         if "Email" in parser:
             email_config = parser["Email"]
     except Exception as e:
-        logging.debug(f"Could not read email config from INI: {e}")
+        logging.debug("Could not read email config from INI (%s)", type(e).__name__)
 
-# Password: ưu tiên env var, KHÔNG đọc từ INI file để tránh lưu plaintext
-_email_password_from_ini = email_config.get("sender_password", "")
+# Legacy INI values are detected for migration only. Credentials come from the environment.
 _email_password = os.getenv("APP_EMAIL_PASSWORD", "")
-if _email_password_from_ini and not os.getenv("APP_EMAIL_PASSWORD"):
+if not _email_password and any(email_config.get(option) for option in SMTP_PASSWORD_OPTIONS):
     logging.warning(
         "[SECURITY] Email password found in gui_settings.ini (plaintext). "
         "Please migrate to APP_EMAIL_PASSWORD environment variable instead."
     )
 
+try:
+    _smtp_port = int(email_config.get("smtp_port", "587"))
+    if not 1 <= _smtp_port <= 65535:
+        _smtp_port = 587
+except ValueError:
+    _smtp_port = 587
+
 EMAIL_SETTINGS = {
     "enabled": False,  # RC2: automatic SMTP disabled
     "smtp_server": email_config.get("smtp_server", "smtp.gmail.com"),
-    "smtp_port": int(email_config.get("smtp_port", "587")),
+    "smtp_port": _smtp_port,
     "sender_email": os.getenv("APP_EMAIL_USER") or email_config.get("sender_email", "your_email@gmail.com"),
     "sender_password": _email_password,
     "recipients": email_config.get("recipients", "recipient1@example.com").split(",") if "recipients" in email_config else ["recipient1@example.com"],

@@ -90,7 +90,8 @@ class TestMapToTemplate:
         # Check columns
         assert list(result.columns) == BIEN_DONG_COLUMNS
         # Check data was mapped
-        assert 'Số Container' in result.columns
+        assert result['Số Container'].tolist() == ['CONT001', 'CONT002']
+        assert result['F/E'].tolist() == ['F', 'E']
     
     def test_map_empty_dataframe(self):
         """Should return empty template for empty input"""
@@ -112,10 +113,8 @@ class TestFilterByOperator:
         }
         df = pd.DataFrame(data)
         
-        # This test might need adjustment based on actual OPERATOR_MAPPING
         result = filter_by_operator(df, 'VIMC Lines')
-        # At minimum, should return a DataFrame
-        assert isinstance(result, pd.DataFrame)
+        assert result[Col.CONTAINER].tolist() == ['A', 'C']
     
     def test_filter_empty_dataframe(self):
         """Should handle empty DataFrame"""
@@ -135,6 +134,7 @@ class TestExportFunctions:
                 Col.CONTAINER: ['CONT001', 'CONT002'],
                 Col.OPERATOR: ['VMC', 'VMC'],
                 Col.FE: ['F', 'E'],
+                Col.SOURCE_KEY: ['gate_in', 'gate_out'],
             }
             df = pd.DataFrame(data)
             
@@ -143,8 +143,12 @@ class TestExportFunctions:
                 df, 'VIMC Lines', 'N12.1.2026', Path(tmpdir)
             )
             
-            # Check - result may be None if no data matches operator
-            # Just verify function runs without error
+            assert result == Path(tmpdir) / 'BIEN DONG - VIMC Lines - N12.1.2026.xlsx'
+            with pd.ExcelFile(result) as workbook:
+                assert workbook.sheet_names == ['BIEN DONG']
+            exported = pd.read_excel(result, sheet_name='BIEN DONG')
+            assert exported['Số Container'].tolist() == ['CONT001', 'CONT002']
+            assert exported['F/E'].tolist() == ['F', 'E']
     
     def test_export_ton_bai_creates_file(self):
         """Export TON BAI should create Excel file"""
@@ -162,7 +166,41 @@ class TestExportFunctions:
                 df, 'VIMC Lines', 'N12.1.2026', Path(tmpdir)
             )
             
-            # Check - result may be None if no data matches operator
+            assert result == Path(tmpdir) / 'TON BAI - VIMC Lines - N12.1.2026.xlsx'
+            with pd.ExcelFile(result) as workbook:
+                assert workbook.sheet_names == ['TON BAI']
+            exported = pd.read_excel(result, sheet_name='TON BAI')
+            assert exported['Container'].tolist() == ['CONT001', 'CONT002']
+            assert exported['F/E'].tolist() == ['F', 'E']
+
+
+def test_bulk_export_holds_conflict_across_stock_and_legacy_movements(tmp_path):
+    from openpyxl import load_workbook
+    from reports.email_template_exporter import export_all_operators
+
+    movements = pd.DataFrame({
+        Col.CONTAINER: ['MOVEMENT-A', 'DISPUTED'], Col.OPERATOR: ['VMC', 'VMC'],
+        'NguonGoc': ['GATE IN', 'GATE IN'],
+    })
+    closing = pd.DataFrame({Col.CONTAINER: ['STOCK-B', 'DISPUTED'], Col.OPERATOR: ['VFC', 'VFC']})
+    result = export_all_operators(movements, closing, 'N12.1.2026', tmp_path, parallel=False)
+
+    assert set(result) == {'VIMC Lines', 'Vinafco'}
+    assert result['VIMC Lines']['ton_bai'] is None
+    assert result['Vinafco']['bien_dong'] is None
+    for carrier, label, sheet, cid in (
+        ('VIMC Lines', 'bien_dong', 'BIEN DONG', 'MOVEMENT-A'),
+        ('Vinafco', 'ton_bai', 'TON BAI', 'STOCK-B'),
+    ):
+        path = result[carrier][label]
+        assert path.name == f'{sheet} - {carrier} - N12.1.2026.xlsx'
+        book = load_workbook(path, read_only=True)
+        try:
+            rows = list(book[sheet].values)
+            container_column = rows[0].index('Số Container' if label == 'bien_dong' else 'Container')
+            assert [row[container_column] for row in rows[1:]] == [cid]
+        finally:
+            book.close()
 
 
 if __name__ == "__main__":

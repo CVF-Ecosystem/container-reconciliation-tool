@@ -114,10 +114,11 @@ def _save_result_record(metadata: Dict[str, Any], output_dir: Path):
         conn.commit()
 
 
-def load_result_metadata(output_dir: Path) -> Dict[str, Any] | None:
+def load_result_metadata(output_dir: Path, *, resolve_publication: bool = True) -> Dict[str, Any] | None:
     """Load the JSON/SQLite latest-result metadata without unpickling arbitrary objects."""
-    from core.rc_publish import current_state
-    output_dir = current_state(output_dir)
+    if resolve_publication:
+        from core.rc_publish import current_state
+        output_dir = current_state(output_dir)
     metadata_path = output_dir / RESULTS_METADATA_FILENAME
     if metadata_path.exists():
         try:
@@ -131,7 +132,7 @@ def load_result_metadata(output_dir: Path) -> Dict[str, Any] | None:
         return None
 
     try:
-        with sqlite3.connect(str(db_path)) as conn:
+        with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True) as conn:
             row = conn.execute(
                 """
                 SELECT schema_version, saved_at, run_timestamp, report_folder,
@@ -155,12 +156,15 @@ def load_result_metadata(output_dir: Path) -> Dict[str, Any] | None:
         return None
 
 
+def _local_pickle_enabled() -> bool:
+    mode = os.getenv("APP_MODE", "").strip().lower()
+    return mode not in {"api-server", "api_server", "server"} and os.getenv("DISABLE_PICKLE_STATE") != "1"
+
+
 def save_results(results: Dict[str, Any], output_dir: Path):
     import hashlib
     output_dir.mkdir(parents=True, exist_ok=True)
-    mode = os.getenv("APP_MODE", "").lower()
-    allow_pickle = mode not in {"api-server", "api_server", "server"} and os.getenv("DISABLE_PICKLE_STATE") != "1"
-    payload = pickle.dumps(results) if allow_pickle else None
+    payload = pickle.dumps(results) if _local_pickle_enabled() else None
     checksum = hashlib.sha256(payload).hexdigest() if payload is not None else None
     metadata = _result_metadata(results, checksum=checksum)
     _save_result_record(metadata, output_dir)
@@ -168,7 +172,9 @@ def save_results(results: Dict[str, Any], output_dir: Path):
         _atomic_write_bytes(output_dir / RESULTS_FILENAME, payload)
     _atomic_write_text(output_dir / RESULTS_METADATA_FILENAME, json.dumps(metadata, ensure_ascii=False, indent=2))
 
-def load_results(output_dir: Path, allow_pickle: bool | None = None) -> Dict[str, Any] | None:
+def load_results(
+    output_dir: Path, allow_pickle: bool | None = None, *, resolve_publication: bool = True
+) -> Dict[str, Any] | None:
     """
     Load previously saved reconciliation results from a pickle file.
     
@@ -178,16 +184,13 @@ def load_results(output_dir: Path, allow_pickle: bool | None = None) -> Dict[str
     Returns:
         Dictionary containing all reconciliation results, or None if file not found.
     """
-    if allow_pickle is None:
-        app_mode = os.getenv("APP_MODE", "").lower()
-        allow_pickle = app_mode not in {"api-server", "api_server", "server"} and os.getenv("DISABLE_PICKLE_STATE") != "1"
-
-    if not allow_pickle:
-        logging.warning("Pickle result loading is disabled in server mode.")
+    if allow_pickle is False or not _local_pickle_enabled():
+        logging.warning("Pickle result loading is disabled.")
         return None
 
-    from core.rc_publish import current_state
-    output_dir = current_state(output_dir)
+    if resolve_publication:
+        from core.rc_publish import current_state
+        output_dir = current_state(output_dir)
     results_path = output_dir / RESULTS_FILENAME
     if not results_path.exists():
         logging.warning("Không tìm thấy file kết quả trung gian (latest_results.pkl).")
@@ -195,7 +198,7 @@ def load_results(output_dir: Path, allow_pickle: bool | None = None) -> Dict[str
     try:
         import hashlib
         payload = results_path.read_bytes()
-        metadata = load_result_metadata(output_dir)
+        metadata = load_result_metadata(output_dir, resolve_publication=False)
         if not metadata or metadata.get("checksum_sha256") != hashlib.sha256(payload).hexdigest():
             logging.error("Pickle checksum missing/mismatch; regenerate results from trusted input.")
             return None

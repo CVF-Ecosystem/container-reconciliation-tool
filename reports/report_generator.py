@@ -2,13 +2,11 @@
 import pandas as pd
 from pathlib import Path
 import logging
+from itertools import zip_longest
 from typing import Dict, Any, Optional
 from config import Col
-
-try:
-    from reports.movement_summary import generate_full_movement_report
-except ImportError:
-    generate_full_movement_report = None
+from reports.movement_summary import create_vosco_movement_summary, generate_full_movement_report
+from utils.rc_excel import excel_cell_token
 
 def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str) -> None:
     """
@@ -129,6 +127,120 @@ def _write_sheet(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str, incl
     from utils.rc_excel import literalize_sheet
     literalize_sheet(writer, sheet_name_clean)
     _auto_format_excel(writer, df_to_write if not include_index else df_to_write.reset_index(), sheet_name_clean)
+
+
+def _carrier_stock_sheets(carrier):
+    opening, closing = carrier.opening, carrier.closing
+    leaving, arriving = carrier.stock_changes()
+    summary = pd.DataFrame({
+        'Hạng mục': ['Tồn Cũ', 'Tồn Mới', 'VÀO (Mới)', 'RA (Rời)', 'Biến Động'],
+        'Số lượng': [len(opening), len(closing), len(arriving), len(leaving), len(closing) - len(opening)],
+    })
+    if not opening.empty:
+        setting = carrier.profile.time_policy()
+        label = '⚠️ Hãng này yêu cầu chia theo CA' if setting.get('mode') == 'split' else '📅 Lấy nguyên ngày (8h-8h)'
+        summary = summary.astype({'Số lượng': 'object'})
+        summary.loc[len(summary)] = ['', '']
+        summary.loc[len(summary)] = [f'{label}: {setting.get("description", "")}', '']
+
+    sheets = {'Tong_Hop': summary}
+    for name, frame in (('Ton_Cu', opening), ('Ton_Moi', closing)):
+        if not frame.empty:
+            sheets[name] = frame
+    changes = [frame.assign(Loai_BD=direction) for direction, frame in (('VÀO', arriving), ('RA', leaving)) if not frame.empty]
+    if changes:
+        sheets['Bien_Dong'] = pd.concat(changes, ignore_index=True)
+    return sheets
+
+
+def _write_carrier_reports(folder, results, raw_data):
+    from reports.email_template_exporter import prepare_carrier_email_workbooks, write_template_workbook
+    from reports.operator_analyzer import analyze_by_operator
+
+    try:
+        analysis = results.get('operator_analysis_result', {})
+        if 'carrier_scope' not in analysis:
+            analysis = analyze_by_operator(
+                raw_data,
+                operator_mismatch=results['main_results'].get('operator_mismatch'),
+            )
+        scope = analysis['carrier_scope']
+        results['carrier_exceptions'] = scope.exceptions
+        summary = _add_total_row(analysis['summary'].reset_index())
+        internal = {'Tong_Hop': summary}
+        if not scope.exceptions.empty:
+            internal['Hang_Can_Xac_Minh'] = scope.exceptions
+        expected = {'6_Ton_Theo_Hang/0_TONG_HOP_TAT_CA.xlsx': internal}
+        date_str = folder.name.removeprefix('Report_').split('_')[0]
+        for carrier in scope.carriers.values():
+            if not carrier.opening.empty or not carrier.closing.empty:
+                expected[f'6_Ton_Theo_Hang/{carrier.profile.stock_filename}'] = _carrier_stock_sheets(carrier)
+            for filename, sheets in prepare_carrier_email_workbooks(carrier, date_str).items():
+                expected[f'7_Email_Templates/{filename}'] = sheets
+        results['carrier_report_expected'] = expected
+
+        (folder / '6_Ton_Theo_Hang').mkdir(exist_ok=True)
+        (folder / '7_Email_Templates').mkdir(exist_ok=True)
+        for name, sheets in expected.items():
+            path = folder / name
+            try:
+                if path.parent.name == '7_Email_Templates':
+                    write_template_workbook(path, sheets)
+                else:
+                    with pd.ExcelWriter(path, engine='xlsxwriter', engine_kwargs={'options': {
+                        'strings_to_formulas': False, 'strings_to_urls': False
+                    }}) as writer:
+                        for sheet, frame in sheets.items():
+                            _write_sheet(writer, frame, sheet)
+            except Exception as error:
+                logging.error('Lỗi ghi báo cáo hãng %s: %s', name, error)
+                results['report_errors'].append(f'{name}: {error}')
+        return scope
+    except Exception as error:
+        logging.error('Lỗi chuẩn bị báo cáo hãng: %s', error)
+        results['report_errors'].append(f'Báo cáo hãng: {error}')
+
+
+def inspect_carrier_reports(folder, results):
+    """Check all planned carrier workbook values and reject unplanned recipient files."""
+    from openpyxl import load_workbook
+
+    folder = Path(folder)
+    expected = results.get('carrier_report_expected')
+    if expected is None:
+        if 'carrier_scope' in results.get('operator_analysis_result', {}):
+            return ['Missing carrier report plan']
+        return []
+
+    errors = []
+    for subdir in ('6_Ton_Theo_Hang', '7_Email_Templates'):
+        for path in (folder / subdir).glob('*.xlsx'):
+            name = path.relative_to(folder).as_posix()
+            if name not in expected:
+                errors.append(f'{name}: unexpected carrier workbook')
+
+    for name, sheets in expected.items():
+        try:
+            book = load_workbook(folder / name, read_only=True, data_only=False)
+            try:
+                if list(book.sheetnames) != list(sheets):
+                    errors.append(f'{name}: carrier sheets differ from computed result')
+                    continue
+                for sheet, frame in sheets.items():
+                    rows = iter(book[sheet].values)
+                    if tuple(frame.columns) != next(rows, ()):
+                        errors.append(f'{name}/{sheet}: carrier columns differ from computed result')
+                        continue
+                    for actual, computed in zip_longest(rows, frame.itertuples(index=False, name=None)):
+                        if actual is None or computed is None or tuple(map(excel_cell_token, actual)) != tuple(map(excel_cell_token, computed)):
+                            errors.append(f'{name}/{sheet}: carrier values or container IDs differ from computed result')
+                            break
+            finally:
+                book.close()
+        except Exception as error:
+            errors.append(f'{name}: cannot read required carrier workbook ({error})')
+    return errors
+
 
 def _create_phuong_an_breakdown(raw_data: Dict[str, pd.DataFrame]) -> pd.DataFrame:
     """
@@ -261,7 +373,6 @@ def create_reports(all_results: Dict[str, Any]) -> None:
     all_results["report_errors"] = []
     report_folder = all_results["report_folder"]
     main_results = all_results["main_results"]
-    operator_analysis_result = all_results["operator_analysis_result"]
     delta_analysis_result = all_results["delta_analysis_result"]
     summary_df = all_results["summary_df"]
     quality_warnings = all_results["quality_warnings"]
@@ -408,212 +519,9 @@ def create_reports(all_results: Dict[str, Any]) -> None:
         all_results["report_errors"].append(f"BIEN_DONG_CHI_TIET: {e}")
     
     # ========================================
-    # FILE 6: TON_THEO_HANG - Tách file riêng cho từng hãng (V5.1.4)
-    # ========================================
-    # Tạo thư mục con cho các file theo hãng
-    hang_folder = report_folder / "6_Ton_Theo_Hang"
-    hang_folder.mkdir(exist_ok=True)
-    
-    # Import time slot filter
-    try:
-        from utils.time_slot_filter import get_operator_time_config, get_shifts_for_operator, get_shift_display_name
-        has_time_filter = True
-    except ImportError:
-        has_time_filter = False
-        logging.warning("[TON_THEO_HANG] Không có time_slot_filter, dùng logic mặc định")
-    
-    try:
-        summary_op = operator_analysis_result.get("summary")
-        
-        # Lấy dữ liệu chi tiết
-        details_ton_cu = operator_analysis_result.get("details_ton_cu", pd.DataFrame())
-        details_ton_moi = operator_analysis_result.get("details_ton_moi", pd.DataFrame())
-        details_roi = operator_analysis_result.get("details_roi_bai", pd.DataFrame())
-        details_vao = operator_analysis_result.get("details_moi_vao", pd.DataFrame())
-        
-        # Gom biến động (Vào + Ra) thành 1 DataFrame
-        df_bien_dong_list = []
-        if not details_vao.empty:
-            df_vao = details_vao.copy()
-            df_vao['Loai_BD'] = 'VÀO'
-            df_bien_dong_list.append(df_vao)
-        if not details_roi.empty:
-            df_roi = details_roi.copy()
-            df_roi['Loai_BD'] = 'RA'
-            df_bien_dong_list.append(df_roi)
-        
-        df_bien_dong = pd.concat(df_bien_dong_list, ignore_index=True) if df_bien_dong_list else pd.DataFrame()
-        
-        # Xác định danh sách hãng
-        all_lines = set()
-        if not details_ton_cu.empty and 'Lines' in details_ton_cu.columns:
-            all_lines.update(details_ton_cu['Lines'].unique())
-        if not details_ton_moi.empty and 'Lines' in details_ton_moi.columns:
-            all_lines.update(details_ton_moi['Lines'].unique())
-        
-        for lines_name in sorted(all_lines):
-            safe_name = lines_name.replace(' ', '_').replace('/', '_')
-            file_path = hang_folder / f"TON_{safe_name}.xlsx"
-            
-            with pd.ExcelWriter(file_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
-                # Lọc dữ liệu theo hãng
-                df_cu_hang = details_ton_cu[details_ton_cu['Lines'] == lines_name].copy() if not details_ton_cu.empty and 'Lines' in details_ton_cu.columns else pd.DataFrame()
-                df_moi_hang = details_ton_moi[details_ton_moi['Lines'] == lines_name].copy() if not details_ton_moi.empty and 'Lines' in details_ton_moi.columns else pd.DataFrame()
-                df_bd_hang = df_bien_dong[df_bien_dong['Lines'] == lines_name].copy() if not df_bien_dong.empty and 'Lines' in df_bien_dong.columns else pd.DataFrame()
-                
-                time_config_note = ""
-                if has_time_filter and Col.OPERATOR in df_cu_hang.columns:
-                    # Lấy operator code đầu tiên trong Lines này
-                    operators = df_cu_hang[Col.OPERATOR].unique().tolist() if not df_cu_hang.empty else []
-                    if operators:
-                        op_code = operators[0]
-                        config = get_operator_time_config(op_code)
-                        mode = config.get("mode", "full_day")
-                        desc = config.get("description", "")
-                        if mode == "split":
-                            time_config_note = f"⚠️ Hãng này yêu cầu chia theo CA: {desc}"
-                        else:
-                            time_config_note = f"📅 Lấy nguyên ngày (8h-8h): {desc}"
-                
-                # Sheet 1: Tổng hợp của hãng này
-                summary_data = {
-                    'Hạng mục': ['Tồn Cũ', 'Tồn Mới', 'VÀO (Mới)', 'RA (Rời)', 'Biến Động'],
-                    'Số lượng': [
-                        len(df_cu_hang),
-                        len(df_moi_hang),
-                        len(df_bd_hang[df_bd_hang['Loai_BD'] == 'VÀO']) if not df_bd_hang.empty and 'Loai_BD' in df_bd_hang.columns else 0,
-                        len(df_bd_hang[df_bd_hang['Loai_BD'] == 'RA']) if not df_bd_hang.empty and 'Loai_BD' in df_bd_hang.columns else 0,
-                        len(df_moi_hang) - len(df_cu_hang)
-                    ]
-                }
-                df_summary = pd.DataFrame(summary_data)
-                
-                # Thêm note về time config
-                if time_config_note:
-                    note_row = pd.DataFrame([{'Hạng mục': '', 'Số lượng': ''}, {'Hạng mục': time_config_note, 'Số lượng': ''}])
-                    df_summary = pd.concat([df_summary, note_row], ignore_index=True)
-                
-                _write_sheet(writer, df_summary, "Tong_Hop", add_total=False)
-                
-                # Sheet 2: Tồn Cũ
-                if not df_cu_hang.empty:
-                    _write_sheet(writer, df_cu_hang, "Ton_Cu")
-                
-                # Sheet 3: Tồn Mới
-                if not df_moi_hang.empty:
-                    _write_sheet(writer, df_moi_hang, "Ton_Moi")
-                
-                # Sheet 4: Biến Động (VÀO + RA gom chung)
-                if not df_bd_hang.empty:
-                    _write_sheet(writer, df_bd_hang, "Bien_Dong")
-            
-            logging.info(f"[TON_THEO_HANG] Đã tạo file: {file_path.name}")
-        
-        # Tạo file tổng hợp TẤT CẢ HÃNG
-        tong_hop_path = hang_folder / "0_TONG_HOP_TAT_CA.xlsx"
-        with pd.ExcelWriter(tong_hop_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
-            if isinstance(summary_op, pd.DataFrame) and not summary_op.empty:
-                df_with_index = summary_op.reset_index()
-                df_with_total = _add_total_row(df_with_index)
-                df_with_total.to_excel(writer, sheet_name="Tong_Hop", index=False)
-            else:
-                _write_sheet(writer, pd.DataFrame(columns=["Lines", "Tồn Cũ", "Tồn Mới", "Biến Động"]), "Tong_Hop")
-        
-        logging.info(f"[TON_THEO_HANG] Đã tạo {len(all_lines)} file riêng theo hãng")
-    except Exception as e:
-        logging.error(f"Lỗi khi tạo TON_THEO_HANG: {e}")
-        all_results["report_errors"].append(f"TON_THEO_HANG: {e}")
-    
-    # ========================================
-    # FILE 7_Email_Templates: Xuất theo template cho email hãng tàu (V5.2)
-    # ========================================
-    export_results = {}  # Store for optional email sending
-    try:
-        from reports.email_template_exporter import export_all_operators
-        
-        email_folder = report_folder / "7_Email_Templates"
-        email_folder.mkdir(exist_ok=True)
-        
-        # Lấy dữ liệu biến động và tồn bãi
-        df_bien_dong_email = pd.DataFrame()
-        if inventory_change_results:
-            df_vao = inventory_change_results.get('moi_vao_bai', pd.DataFrame())
-            df_roi = inventory_change_results.get('da_roi_bai', pd.DataFrame())
-            df_bien_dong_email = pd.concat([df_vao, df_roi], ignore_index=True) if not df_vao.empty or not df_roi.empty else pd.DataFrame()
-        
-        df_ton_bai_email = raw_data.get('ton_moi', pd.DataFrame())
-        
-        # Extract date string from report folder name
-        folder_name = report_folder.name  # e.g., "Report_N12.01.2026_16h12"
-        date_str = folder_name.replace("Report_", "").split("_")[0]  # "N12.01.2026"
-        
-        # Xuất files cho tất cả operators (với parallel processing)
-        if not df_bien_dong_email.empty or not df_ton_bai_email.empty:
-            df_ton_cu = raw_data.get('ton_cu', pd.DataFrame())
-            df_gate_in = raw_data.get('gate_in', pd.DataFrame())
-            df_gate_out = raw_data.get('gate_out', pd.DataFrame())
-            
-            if not df_bien_dong_email.empty:
-                try:
-                    from reports.email_template_exporter import enrich_with_raw_gate_data
-                    df_bien_dong_email = enrich_with_raw_gate_data(
-                        df_bien_dong_email, 
-                        df_gate_in=df_gate_in, 
-                        df_gate_out=df_gate_out
-                    )
-                    logging.info("[EMAIL_TEMPLATES] Đã bổ sung thông tin từ raw gate data")
-                except Exception as enrich_err:
-                    logging.warning(f"[EMAIL_TEMPLATES] Không thể enrich data: {enrich_err}")
-                    all_results["report_errors"].append(f"EMAIL_TEMPLATES enrichment: {enrich_err}")
-            
-            export_results = export_all_operators(
-                df_bien_dong=df_bien_dong_email,
-                df_ton_bai=df_ton_bai_email,
-                date_str=date_str,
-                output_dir=email_folder,
-                parallel=True,
-                df_ton_cu=df_ton_cu,
-                df_gate_in=df_gate_in,
-                df_gate_out=df_gate_out,
-                enable_stacking_incoming_filter=True
-            )
-            from reports.email_template_exporter import get_operator_list, filter_by_operator, filter_gate_only
-            for operator in get_operator_list():
-                outputs = export_results.get(operator, {})
-                expected_stock = not filter_by_operator(df_ton_bai_email, operator).empty
-                expected_move = not filter_gate_only(filter_by_operator(df_bien_dong_email, operator)).empty
-                for label, required in (('ton_bai', expected_stock), ('bien_dong', expected_move)):
-                    if required and (not outputs.get(label) or not Path(outputs[label]).is_file()):
-                        all_results['report_errors'].append(f'{operator}: missing {label} template')
-            logging.info(f"[EMAIL_TEMPLATES] Đã tạo files email cho {len(export_results)} hãng tại: {email_folder}")
+    # FILE 6 & 7: Prepare both carrier outputs from the same validated ownership scope.
+    carrier_scope = _write_carrier_reports(report_folder, all_results, raw_data)
 
-
-            
-            # Uncomment để bật tự động gửi email
-            # try:
-            #     from reports.email_sender import send_operator_emails
-            #     from config import EMAIL_SETTINGS
-            #     if EMAIL_SETTINGS.get("enabled", False):
-            #         smtp_config = {
-            #             'server': EMAIL_SETTINGS.get('smtp_server'),
-            #             'port': EMAIL_SETTINGS.get('smtp_port'),
-            #             'email': EMAIL_SETTINGS.get('sender_email'),
-            #             'password': EMAIL_SETTINGS.get('sender_password')
-            #         }
-            #         send_results = send_operator_emails(export_results, date_str, smtp_config)
-            #         logging.info(f"[AUTO_EMAIL] Đã gửi {sum(1 for r in send_results.values() if r.get('success'))} emails")
-            # except Exception as email_err:
-            #     logging.warning(f"[AUTO_EMAIL] Không thể gửi email tự động: {email_err}")
-        else:
-            logging.warning("[EMAIL_TEMPLATES] Không có dữ liệu để xuất email templates")
-            
-    except ImportError:
-        logging.warning("[EMAIL_TEMPLATES] Module email_template_exporter chưa được cài đặt")
-        all_results["report_errors"].append("EMAIL_TEMPLATES: module unavailable")
-    except Exception as e:
-        logging.error(f"Lỗi khi tạo EMAIL_TEMPLATES: {e}")
-        all_results["report_errors"].append(f"EMAIL_TEMPLATES: {e}")
-    
     # ========================================
     # FILE 8: MASTER_LOG.xlsx - Tra cứu
     # ========================================
@@ -631,54 +539,54 @@ def create_reports(all_results: Dict[str, Any]) -> None:
     # ========================================
     # FILE 9: V5.1 MOVEMENT_SUMMARY.xlsx - Biến động chi tiết
     # ========================================
-    if generate_full_movement_report is not None:
-        movement_path = report_folder / "9. MOVEMENT_SUMMARY.xlsx"
-        try:
-            df_movement, balance_info = generate_full_movement_report(raw_data)
-            with pd.ExcelWriter(movement_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
-                # Sheet 1: Tổng hợp biến động
-                _write_sheet(writer, df_movement, "Tong_Hop_Bien_Dong", add_total=False)
-                
-                # Sheet 2: Thông tin cân đối
-                balance_df = pd.DataFrame([{
-                    'Hạng mục': 'Tồn cũ',
-                    'Giá trị': balance_info['ton_cu']
-                }, {
-                    'Hạng mục': 'Nhập (Gate In + Nhập tàu)',
-                    'Giá trị': balance_info['nhap']
-                }, {
-                    'Hạng mục': 'Xuất (Gate Out + Xuất tàu)',
-                    'Giá trị': balance_info['xuat']
-                }, {
-                    'Hạng mục': 'Tồn mới dự kiến',
-                    'Giá trị': balance_info['ton_moi_du_kien']
-                }, {
-                    'Hạng mục': 'Tồn mới thực tế',
-                    'Giá trị': balance_info['ton_moi_thuc_te']
-                }, {
-                    'Hạng mục': 'Chênh lệch',
-                    'Giá trị': balance_info['chenh_lech']
-                }, {
-                    'Hạng mục': 'Trạng thái',
-                    'Giá trị': '✅ CÂN ĐỐI' if balance_info['can_doi'] else '❌ CHƯA CÂN ĐỐI'
-                }])
-                _write_sheet(writer, balance_df, "Can_Doi", add_total=False)
-                
-                try:
-                    from reports.movement_summary import create_vosco_movement_summary
-                    df_vosco = create_vosco_movement_summary(raw_data, exclude_soc=True)
-                    if not df_vosco.empty:
-                        _write_sheet(writer, df_vosco, "Vosco_COC_Only", add_total=False)
-                        logging.info("[MOVEMENT] Đã thêm sheet Vosco_COC_Only (loại trừ SOC)")
-                except Exception as vosco_err:
-                    logging.warning(f"[MOVEMENT] Không thể tạo sheet Vosco: {vosco_err}")
-                
-            logging.info(f"Đã tạo file Movement Summary: {movement_path}")
-        except Exception as e:
-            logging.error(f"Lỗi khi tạo MOVEMENT_SUMMARY: {e}")
-            all_results["report_errors"].append(f"MOVEMENT_SUMMARY: {e}")
+    movement_path = report_folder / "9. MOVEMENT_SUMMARY.xlsx"
+    try:
+        df_movement, balance_info = generate_full_movement_report(raw_data)
+        with pd.ExcelWriter(movement_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
+            # Sheet 1: Tổng hợp biến động
+            _write_sheet(writer, df_movement, "Tong_Hop_Bien_Dong", add_total=False)
 
-    
+            # Sheet 2: Thông tin cân đối
+            balance_df = pd.DataFrame([{
+                'Hạng mục': 'Tồn cũ',
+                'Giá trị': balance_info['ton_cu']
+            }, {
+                'Hạng mục': 'Nhập (Gate In + Nhập tàu)',
+                'Giá trị': balance_info['nhap']
+            }, {
+                'Hạng mục': 'Xuất (Gate Out + Xuất tàu)',
+                'Giá trị': balance_info['xuat']
+            }, {
+                'Hạng mục': 'Tồn mới dự kiến',
+                'Giá trị': balance_info['ton_moi_du_kien']
+            }, {
+                'Hạng mục': 'Tồn mới thực tế',
+                'Giá trị': balance_info['ton_moi_thuc_te']
+            }, {
+                'Hạng mục': 'Chênh lệch',
+                'Giá trị': balance_info['chenh_lech']
+            }, {
+                'Hạng mục': 'Trạng thái',
+                'Giá trị': '✅ CÂN ĐỐI' if balance_info['can_doi'] else '❌ CHƯA CÂN ĐỐI'
+            }])
+            _write_sheet(writer, balance_df, "Can_Doi", add_total=False)
+
+            if carrier_scope is None:
+                raise ValueError('Thiếu dữ liệu dùng chung cho báo cáo hãng.')
+            df_vosco = create_vosco_movement_summary(raw_data, scope=carrier_scope)
+            _write_sheet(writer, df_vosco, "Vosco_COC_Only", add_total=False)
+            all_results['carrier_report_expected'][movement_path.name] = {
+                'Tong_Hop_Bien_Dong': df_movement,
+                'Can_Doi': balance_df,
+                'Vosco_COC_Only': df_vosco,
+            }
+
+        logging.info(f"Đã tạo file Movement Summary: {movement_path}")
+    except Exception as e:
+        logging.error(f"Lỗi khi tạo MOVEMENT_SUMMARY: {e}")
+        all_results["report_errors"].append(f"MOVEMENT_SUMMARY: {e}")
+
+
     # ========================================
     # FILE 10: V5.1 ERRORS_V51.xlsx - Kiểm tra lỗi V5.1
     # ========================================

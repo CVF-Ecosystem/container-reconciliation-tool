@@ -4,9 +4,12 @@ from pathlib import Path
 import logging
 from typing import Dict, Any
 from datetime import datetime
-from config import Col, COMPARE_COLS_FOR_MISMATCH, START_DATE, END_DATE, TIME_PRIORITY_COLS
+from config import Col, COMPARE_COLS_FOR_MISMATCH, START_DATE, END_DATE
 from utils.schemas import MainReconResult
+from utils.exceptions import ValidationError
 from core.duplicate_checker import run_all_duplicate_checks, generate_duplicate_summary
+from core.rc_events import gate_fe_candidates, latest_movement_rows
+from core.rc_integrity import movement_sequence
 
 def generate_mismatch_notes(row: pd.Series) -> str:
     """Tạo ghi chú chi tiết về các điểm sai lệch thông tin."""
@@ -73,39 +76,22 @@ def correct_future_dates(df: pd.DataFrame, run_time: datetime) -> tuple[pd.DataF
     return df, df_future_report
 
 def identify_pending_shifting(df_all_moves: pd.DataFrame, df_ton_moi: pd.DataFrame) -> pd.DataFrame:
-    """
-    Xác định các container Restow (N-Shifting) nhưng chưa có X-Shifting và vẫn đang nằm bãi.
-    Logic: Tìm giao dịch Shifting cuối cùng, nếu là 'nhap_shifting' và cont có trong 'ton_moi' -> Pending.
-    """
+    """Show pending restow only when its inbound is the latest known movement."""
     if df_all_moves.empty or df_ton_moi.empty:
         return pd.DataFrame()
-        
-    # Chỉ lấy các giao dịch Shifting
-    df_shifting = df_all_moves[df_all_moves[Col.SOURCE_KEY].isin(['nhap_shifting', 'xuat_shifting'])].copy()
-    if df_shifting.empty:
-        return pd.DataFrame()
-        
-    # Sắp xếp theo thời gian tăng dần để lấy giao dịch mới nhất
-    if Col.TRANSACTION_TIME in df_shifting.columns:
-        df_shifting = df_shifting.sort_values(by=[Col.CONTAINER, Col.TRANSACTION_TIME])
-        
-    # Lấy trạng thái shifting cuối cùng
-    df_last_shifting = df_shifting.drop_duplicates(subset=[Col.CONTAINER], keep='last')
-    
-    # Lọc những cont có trạng thái cuối là NHAP_SHIFTING (xuống bãi chưa lên tàu)
-    df_pending = df_last_shifting[df_last_shifting[Col.SOURCE_KEY] == 'nhap_shifting'].copy()
-    
-    # Kiểm tra xem cont có thực sự còn nằm bãi không (có trong TON MOI)
-    pending_conts = df_pending[df_pending[Col.CONTAINER].isin(df_ton_moi[Col.CONTAINER])]
-    
-    if not pending_conts.empty:
-        pending_conts['GhiChu_Shifting'] = 'Hàng đảo chuyển đang nằm bãi (Pending Restow)'
-        logging.info(f"  -> Phát hiện {len(pending_conts)} container Shifting đang nằm bãi.")
-        
-    return pending_conts
+    latest = latest_movement_rows(df_all_moves)
+    if latest.empty:
+        return latest
+    pending = latest.loc[
+        latest[Col.SOURCE_KEY].eq("nhap_shifting")
+        & latest[Col.CONTAINER].isin(df_ton_moi[Col.CONTAINER])
+    ].copy()
+    if not pending.empty:
+        pending["GhiChu_Shifting"] = "Hàng đảo chuyển đang nằm bãi (Pending Restow)"
+    return pending
 
 
-def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Path, run_time: datetime) -> Dict[str, Any]:
+def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Path, run_time: datetime, *, period_scoped: bool = False) -> Dict[str, Any]:
     """
     Execute the main reconciliation logic (Rule Engine).
     
@@ -139,10 +125,11 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
     logging.info(f"[V4.3] Đã kiểm tra container trùng lặp theo B3 Checklist.")
     # <<< END V4.3 >>>
 
-    df_suspicious_dates = find_suspicious_dates(df_all_moves, run_time)
-    df_all_moves, df_future_report = correct_future_dates(df_all_moves, run_time)
+    physical_moves = df_all_moves.loc[~df_all_moves[Col.SOURCE_KEY].eq("ton_cu")]
+    df_suspicious_dates = find_suspicious_dates(physical_moves, run_time)
+    _, df_future_report = correct_future_dates(physical_moves, run_time)
 
-    if START_DATE and END_DATE:
+    if not period_scoped and START_DATE and END_DATE:
         start = pd.to_datetime(START_DATE, dayfirst=True)
         end = pd.to_datetime(END_DATE, dayfirst=True).replace(hour=23, minute=59, second=59)
         is_transaction = ~df_all_moves[Col.SOURCE_KEY].isin(['ton_cu'])
@@ -164,6 +151,10 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
 
     set_lythuyet = set(df_ton_ly_thuyet[Col.CONTAINER])
     set_thucte = set(df_ton_moi[Col.CONTAINER])
+    if period_scoped:
+        replay = movement_sequence(file_dfs)
+        if replay["expected"] != set_lythuyet or replay["balance"] != len(set_lythuyet):
+            raise ValidationError("Tồn lý thuyết sai tập container hoặc số lượng theo chuỗi IN/OUT.")
 
     cont_khop = list(set_lythuyet.intersection(set_thucte))
     cont_thieu = list(set_lythuyet.difference(set_thucte))
@@ -176,8 +167,10 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
     op_lt, op_tt = f'{Col.OPERATOR}_lythuyet', f'{Col.OPERATOR}_thucte'
     operator_mismatch = pd.DataFrame()
     if op_lt in df_khop_details and op_tt in df_khop_details:
-        a = df_khop_details[op_lt].astype('string').fillna('').str.strip().str.upper()
-        b = df_khop_details[op_tt].astype('string').fillna('').str.strip().str.upper()
+        from reports.carrier_scope import CarrierRegistry, carrier_token
+        registry = CarrierRegistry()
+        a = df_khop_details[op_lt].map(lambda value: registry.resolve(value) or carrier_token(value))
+        b = df_khop_details[op_tt].map(lambda value: registry.resolve(value) or carrier_token(value))
         operator_mismatch = df_khop_details[a.ne(b)].copy()
     df_khop_sai_info = df_khop_details[mismatch_mask].copy()
     df_ton_chuan = df_khop_details[~mismatch_mask].copy()
@@ -245,118 +238,29 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
     df_chenh_lech_am = df_ton_ly_thuyet[df_ton_ly_thuyet[Col.CONTAINER].isin(cont_thieu)].copy()  # Có lệnh chưa về
     df_chenh_lech_duong_raw = df_ton_moi[df_ton_moi[Col.CONTAINER].isin(cont_thua)].copy()  # Chưa có lệnh (raw)
     
-    # Container CFS có cặp Gate OUT + Gate IN trong ngày, chỉ thay đổi F/E, vẫn tồn bãi
-    df_bien_dong_fe = pd.DataFrame()  # Container biến động F/E (CFS)
-    df_chenh_lech_duong = df_chenh_lech_duong_raw.copy()  # Tồn thực sự chưa có lệnh
-    
-    df_gate_in_all = file_dfs.get('gate_in', pd.DataFrame())
-    df_gate_out_all = file_dfs.get('gate_out', pd.DataFrame())
-    
-    if not df_chenh_lech_duong_raw.empty and not df_gate_out_all.empty and not df_gate_in_all.empty:
-        # Tìm container có CẢ Gate OUT lẫn Gate IN trong cùng kỳ
-        cont_gate_out = set(df_gate_out_all[Col.CONTAINER]) if Col.CONTAINER in df_gate_out_all.columns else set()
-        cont_gate_in = set(df_gate_in_all[Col.CONTAINER]) if Col.CONTAINER in df_gate_in_all.columns else set()
-        cont_chenh_lech = set(df_chenh_lech_duong_raw[Col.CONTAINER])
-        
-        # Container có cả OUT + IN = có thể là CFS
-        cont_co_ca_out_in = cont_gate_out.intersection(cont_gate_in)
-        cont_cfs_candidate = cont_chenh_lech.intersection(cont_co_ca_out_in)
-        
-        if cont_cfs_candidate:
-            # Kiểm tra F/E thay đổi giữa Gate OUT và Gate IN (hoặc TON MOI)
-            df_out_check = df_gate_out_all[df_gate_out_all[Col.CONTAINER].isin(cont_cfs_candidate)].copy()
-            df_in_check = df_gate_in_all[df_gate_in_all[Col.CONTAINER].isin(cont_cfs_candidate)].copy()
-            
-            if Col.FE in df_out_check.columns and Col.FE in df_in_check.columns:
-                # Lấy F/E từ Gate OUT (lúc ra) và Gate IN (lúc vào lại)
-                df_out_fe = df_out_check.sort_values(Col.TRANSACTION_TIME).drop_duplicates(subset=[Col.CONTAINER], keep='last')[[Col.CONTAINER, Col.FE, Col.PHUONG_AN, Col.TRANSACTION_TIME]]
-                df_in_fe = df_in_check.sort_values(Col.TRANSACTION_TIME).drop_duplicates(subset=[Col.CONTAINER], keep='last')[[Col.CONTAINER, Col.FE, Col.PHUONG_AN, Col.TRANSACTION_TIME]]
-                
-                df_out_fe.columns = [Col.CONTAINER, 'F/E_OUT', 'PhuongAn_OUT', 'Time_OUT']
-                df_in_fe.columns = [Col.CONTAINER, 'F/E_NOW', 'PhuongAn_IN', 'Time_IN']
-                
-                df_cfs_compare = pd.merge(df_out_fe, df_in_fe, on=Col.CONTAINER, how='inner')
-                
-                if not df_cfs_compare.empty:
-                    # F/E thay đổi = CFS hợp lệ (Đóng hàng E→F, Rút hàng F→E)
-                    df_cfs_compare['FE_Changed'] = (df_cfs_compare['F/E_OUT'].isin(['F', 'E']) & df_cfs_compare['F/E_NOW'].isin(['F', 'E']) & (df_cfs_compare['F/E_OUT'] != df_cfs_compare['F/E_NOW']) & (df_cfs_compare['Time_OUT'] < df_cfs_compare['Time_IN']))
-                    
-                    df_cfs_valid = df_cfs_compare[df_cfs_compare['FE_Changed']].copy()
-                    
-                    if not df_cfs_valid.empty:
-                        # Thêm lý do
-                        df_cfs_valid['LyDo'] = df_cfs_valid.apply(
-                            lambda r: f"Doi F/E: {r['F/E_OUT']} => {r['F/E_NOW']} ({r['PhuongAn_OUT']} / {r['PhuongAn_IN']})", 
-                            axis=1
-                        )
-                        
-                        # Merge với thông tin đầy đủ từ TON MOI
-                        cont_cfs_set = set(df_cfs_valid[Col.CONTAINER])
-                        df_bien_dong_fe = df_chenh_lech_duong_raw[df_chenh_lech_duong_raw[Col.CONTAINER].isin(cont_cfs_set)].copy()
-                        
-                        # Thêm thông tin F/E thay đổi
-                        df_cfs_info = df_cfs_valid[[Col.CONTAINER, 'F/E_OUT', 'F/E_NOW', 'PhuongAn_OUT', 'PhuongAn_IN', 'LyDo']]
-                        df_bien_dong_fe = pd.merge(df_bien_dong_fe, df_cfs_info, on=Col.CONTAINER, how='left')
-                        
-                        # Loại bỏ container CFS khỏi "tồn chưa có lệnh"
-                        # CFS candidate is an annotation, not proof of an explained surplus.
-                        df_chenh_lech_duong = df_chenh_lech_duong_raw.copy()
-                        
-                        logging.info(f"  -> V5.1.1: {len(df_bien_dong_fe)} container CFS (Đóng/Rút hàng - đổi F/E) được tách riêng")
-    
-    # Container có NHẬP nhưng không tồn → Kiểm tra có XUẤT tương ứng không?
-    df_da_xu_ly = pd.DataFrame()  # Có NHẬP + có XUẤT = flow bình thường
-    df_nhap_khong_xuat = pd.DataFrame()  # Có NHẬP + KHÔNG có XUẤT = cảnh báo
-    
-    if not df_chenh_lech_am.empty:
-        # Lấy tập container đã XUẤT (từ các nguồn OUT)
-        df_xuat_list = []
-        for key in ['gate_out', 'xuat_tau', 'xuat_shifting']:
-            df_xuat = file_dfs.get(key, pd.DataFrame())
-            if not df_xuat.empty and Col.CONTAINER in df_xuat.columns:
-                df_xuat_list.append(df_xuat[[Col.CONTAINER]].copy())
-        
-        set_da_xuat = set()
-        if df_xuat_list:
-            df_all_xuat = pd.concat(df_xuat_list, ignore_index=True)
-            set_da_xuat = set(df_all_xuat[Col.CONTAINER])
-        
-        # Kiểm tra từng container "thiếu" có chứng từ xuất không
-        cont_chenh_lech_am = set(df_chenh_lech_am[Col.CONTAINER])
-        
-        cont_da_xu_ly = set()  # OUT before latest IN cannot explain missing stock.
-        # Keep every theoretical-but-missing container unresolved.  # Có xuất = OK
-        cont_nhap_khong_xuat = cont_chenh_lech_am  # Không có xuất = Cảnh báo
-        
-        # Tạo DataFrame kết quả
-        if cont_da_xu_ly:
-            df_da_xu_ly = df_chenh_lech_am[df_chenh_lech_am[Col.CONTAINER].isin(cont_da_xu_ly)].copy()
-            df_da_xu_ly['TrangThai'] = '✅ Đã xử lý (có NHẬP + có XUẤT)'
-            logging.info(f"  -> {len(df_da_xu_ly)} container đã xử lý xong (NHẬP → XUẤT)")
-        
-        if cont_nhap_khong_xuat:
-            df_nhap_khong_xuat = df_chenh_lech_am[df_chenh_lech_am[Col.CONTAINER].isin(cont_nhap_khong_xuat)].copy()
-            df_nhap_khong_xuat['TrangThai'] = '⚠️ CẢNH BÁO: Có NHẬP nhưng không tìm thấy XUẤT'
-            logging.warning(f"  -> ⚠️ {len(df_nhap_khong_xuat)} container có NHẬP nhưng KHÔNG CÓ XUẤT (cần kiểm tra!)")
-    
-    if not df_chenh_lech_duong.empty:
-        df_chenh_lech_duong['TrangThai'] = 'Tồn bãi chưa có lệnh trong ngày'
-    
+    # A possible CFS pair annotates the evidence without changing any inventory group.
+    df_bien_dong_fe = gate_fe_candidates(df_all_moves, df_ton_moi)
+    df_chenh_lech_duong = df_chenh_lech_duong_raw.assign(
+        TrangThai="Tồn bãi chưa có lệnh trong ngày"
+    )
+
+    latest_movement = latest_movement_rows(df_all_moves)
     df_xuat_tau_van_ton = pd.DataFrame()
-    set_ton_moi = set(df_ton_moi[Col.CONTAINER])
-    
-    for out_key in ['xuat_tau', 'xuat_shifting']:
-        df_out = file_dfs.get(out_key, pd.DataFrame())
-        if not df_out.empty and Col.CONTAINER in df_out.columns:
-            last_ship_out = df_final_state[(df_final_state[Col.SOURCE_KEY] == out_key) & (df_final_state[Col.MOVE_TYPE] == 'OUT')]
-            van_ton_via_tau = set(last_ship_out[Col.CONTAINER]).intersection(set_ton_moi)
-            if van_ton_via_tau:
-                df_temp = last_ship_out[last_ship_out[Col.CONTAINER].isin(van_ton_via_tau)].copy()
-                df_temp['LyDo'] = f'XUẤT TÀU ({out_key}) NHƯNG VẪN TỒN - LỖI NGHIÊM TRỌNG'
-                df_xuat_tau_van_ton = pd.concat([df_xuat_tau_van_ton, df_temp], ignore_index=True)
-    
-    if not df_xuat_tau_van_ton.empty:
-        logging.error(f"  -> 🔴 {len(df_xuat_tau_van_ton)} container XUẤT TÀU nhưng vẫn tồn - LỖI NGHIÊM TRỌNG!")
+    if not latest_movement.empty:
+        df_xuat_tau_van_ton = latest_movement.loc[
+            latest_movement[Col.SOURCE_KEY].eq("xuat_tau")
+            & latest_movement[Col.MOVE_TYPE].eq("OUT")
+            & latest_movement[Col.CONTAINER].isin(set_thucte)
+        ].copy()
+        if not df_xuat_tau_van_ton.empty:
+            df_xuat_tau_van_ton["LyDo"] = "XUẤT TÀU NHƯNG VẪN TỒN - LỖI NGHIÊM TRỌNG"
+            logging.error("Phát hiện %d container xuất tàu nhưng vẫn tồn.", len(df_xuat_tau_van_ton))
+
+    documentary_gaps = duplicate_check_results.get("TH3_missing_gate_record", pd.DataFrame())
+    explained_documentary_gaps = (
+        int(documentary_gaps["OpeningOrPriorInboundEvidence"].sum())
+        if "OpeningOrPriorInboundEvidence" in documentary_gaps else 0
+    )
 
     # Hide the ordering sentinel from exported event-time observations.
     df_all_moves_sorted = df_all_moves_sorted.copy()
@@ -392,6 +296,7 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
             "ton_moi": len(df_ton_moi), 
             "future_moves": len(df_future_report),
             "suspicious_dates": len(df_suspicious_dates),
-            "duplicates_found": sum(len(df) for df in duplicate_check_results.values() if not df.empty)
+            "duplicates_found": sum(len(df) for df in duplicate_check_results.values() if not df.empty),
+            "explained_documentary_gaps": explained_documentary_gaps,
         }
     }

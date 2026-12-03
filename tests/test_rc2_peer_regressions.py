@@ -189,7 +189,9 @@ def test_preview_is_not_published():
     assert data_status(ctx)=='PREVIEW_ONLY'
 
 
-def test_report_content_gate_positive_and_wrong_container(tmp_path):
+def test_report_content_gate_positive_and_wrong_container(tmp_path, monkeypatch):
+    # This fixture isolates the mandatory non-carrier detail workbooks.
+    monkeypatch.setattr("reports.report_generator.inspect_carrier_reports", lambda *_: [])
     detail = stock(('A',))
     summary = pd.DataFrame({'Hang muc':['TONG TON BAI'],'So luong':[1]})
     data = {'ton_cu': detail, 'ton_moi': detail}
@@ -203,8 +205,8 @@ def test_report_content_gate_positive_and_wrong_container(tmp_path):
             if sheet=='1_Tong_Hop_Chinh': ws.append(list(summary.columns));ws.append(['TONG TON BAI',1])
             elif sheet=='Can_Doi':
                 ws.append(['Hạng mục','Giá trị'])
-                for row in [('Tồn cũ',1),('Nhập (Gate In + Nhập tàu)',0),('Xuất (Gate Out + Xuất tàu)',0),('Tồn mới dự kiến',1),('Tồn mới thực tế',1),('Chênh lệch',0)]:ws.append(row)
-            elif sheet in detail_sheets: ws.append([Col.CONTAINER]);ws.append(['A'])
+                for row in [('Tồn cũ',1),('Nhập (Gate In + Nhập tàu)',0),('Xuất (Gate Out + Xuất tàu)',0),('Tồn mới dự kiến',1),('Tồn mới thực tế',1),('Chênh lệch',0),('Trạng thái','✅ CÂN ĐỐI')]:ws.append(row)
+            elif sheet in detail_sheets: ws.append(list(detail.columns));ws.append(detail.iloc[0].tolist())
             else: ws.append(['Status'])
         book.save(path)
     assert len(inspect_reports(tmp_path,result))==len(REQUIRED_REPORTS)

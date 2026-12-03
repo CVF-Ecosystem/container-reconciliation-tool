@@ -7,6 +7,7 @@ import logging
 from typing import Dict, List, Tuple, Any, Set
 from datetime import timedelta
 from config import Col
+from core.rc_events import latest_movement_rows, ordered_movement_rows
 
 # ============================================================================
 # PHẦN 1: KIỂM TRA TRÙNG LẶP (B3 CHECKLIST)
@@ -123,90 +124,60 @@ def check_duplicates_with_time_difference(
 # PHẦN 2: KIỂM TRA SAI SÓT B14 CHECKLIST
 # ============================================================================
 
-def check_th3_missing_transaction_line(
-    file_dfs: Dict[str, pd.DataFrame]
-) -> pd.DataFrame:
-    """
-    TH 3: Cont Gate In và GATE Out bị thiếu 1 dòng biến động.
-    (Container CFS thường có 2 dòng E+F: Rỗng Đóng/Rỗng Rút)
-    
-    Logic: Container có trong Gate In nhưng không có trong Gate Out (hoặc ngược lại)
-    trong khi đã có thời gian giao dịch hoàn tất.
-    """
-    logging.info("[TH3] Kiểm tra container thiếu dòng biến động Gate In/Out...")
-    
-    df_gate_in = file_dfs.get('gate_in', pd.DataFrame())
-    df_gate_out = file_dfs.get('gate_out', pd.DataFrame())
-    
-    if df_gate_in.empty or df_gate_out.empty:
-        return pd.DataFrame()
-    
-    if Col.CONTAINER not in df_gate_in.columns or Col.CONTAINER not in df_gate_out.columns:
-        return pd.DataFrame()
-    
-    set_gate_in = set(df_gate_in[Col.CONTAINER])
-    set_gate_out = set(df_gate_out[Col.CONTAINER])
-    
-    # Container có Gate Out nhưng không có Gate In
-    cont_out_no_in = set_gate_out - set_gate_in
-    # Container có Gate In nhưng không có Gate Out (có thể vẫn tồn bãi - cần cross-check với tồn mới)
-    
-    results = []
-    
-    if cont_out_no_in:
-        df_missing = df_gate_out[df_gate_out[Col.CONTAINER].isin(cont_out_no_in)].copy()
-        df_missing['LoaiBatThuong'] = 'TH3 - Gate Out nhưng KHÔNG CÓ Gate In'
-        results.append(df_missing)
-        logging.warning(f"[TH3] {len(cont_out_no_in)} container có Gate Out nhưng không có Gate In.")
-    
-    if results:
-        return pd.concat(results, ignore_index=True)
-    
-    return pd.DataFrame()
+def _dated_events(file_dfs):
+    """Build event rows and accept legacy callers' gate timestamp columns."""
+    exits = [Col.CONT_RA_BAI, Col.XE_RA_CONG]
+    entries = [Col.XE_VAO_CONG, Col.CONT_VAO_BAI]
+    frames = []
+    for key, frame in file_dfs.items():
+        if key in {"ton_cu", "ton_moi"} or frame.empty or Col.CONTAINER not in frame:
+            continue
+        event = frame.assign(**{Col.SOURCE_KEY: key})
+        if Col.TRANSACTION_TIME not in event:
+            fields = exits if key == "gate_out" else entries if key == "gate_in" else []
+            event[Col.TRANSACTION_TIME] = pd.NaT
+            for field in fields:
+                if field in event:
+                    event[Col.TRANSACTION_TIME] = event[Col.TRANSACTION_TIME].fillna(
+                        pd.to_datetime(event[field], errors="coerce")
+                    )
+        frames.append(event)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-def check_th4_gateout_but_still_in_inventory(
-    file_dfs: Dict[str, pd.DataFrame]
-) -> pd.DataFrame:
-    """
-    TH 4: Cont Gate Out giao rồi (cột "Container ra bãi" có giá trị) 
-    nhưng list tồn bãi mới 8h vẫn còn (Outgoing).
-    """
-    logging.info("[TH4] Kiểm tra container Gate Out xong nhưng vẫn tồn bãi...")
-    
-    df_gate_out = file_dfs.get('gate_out', pd.DataFrame())
-    df_ton_moi = file_dfs.get('ton_moi', pd.DataFrame())
-    
-    if df_gate_out.empty or df_ton_moi.empty:
+def check_th3_missing_transaction_line(file_dfs: Dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Identify an OUT without a prior Gate IN, independently of stock balance."""
+    events = ordered_movement_rows(_dated_events(file_dfs))
+    if events.empty:
+        return events
+    previous = events.groupby(Col.CONTAINER, sort=False)[[Col.SOURCE_KEY, Col.TRANSACTION_TIME]].shift()
+    has_prior = previous[Col.TRANSACTION_TIME].lt(events[Col.TRANSACTION_TIME])
+    outbound = events[Col.SOURCE_KEY].eq("gate_out")
+    documented_entry = has_prior & previous[Col.SOURCE_KEY].eq("gate_in")
+    missing = events.loc[outbound & ~documented_entry].copy()
+    if missing.empty:
+        return missing
+    opening = file_dfs.get("ton_cu", pd.DataFrame())
+    opened = set(opening[Col.CONTAINER]) if Col.CONTAINER in opening else set()
+    corroborated = has_prior & previous[Col.SOURCE_KEY].isin(["nhap_tau", "nhap_shifting"])
+    from_opening = previous[Col.SOURCE_KEY].isna() & events[Col.CONTAINER].isin(opened)
+    missing["OpeningOrPriorInboundEvidence"] = (corroborated | from_opening).loc[missing.index]
+    missing["LoaiBatThuong"] = "TH3 - Gate Out chưa thấy Gate In trước đó trong kỳ"
+    return missing
+
+
+def check_th4_gateout_but_still_in_inventory(file_dfs: Dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Flag a latest Gate OUT only when the container still appears in closing stock."""
+    closing = file_dfs.get("ton_moi", pd.DataFrame())
+    latest = latest_movement_rows(_dated_events(file_dfs))
+    if latest.empty or closing.empty or Col.CONTAINER not in closing:
         return pd.DataFrame()
-    
-    # Lọc container đã giao xong (có thời gian "Container ra bãi" hoặc "Xe ra cổng")
-    time_cols = [Col.CONT_RA_BAI, Col.XE_RA_CONG]
-    existing_time_cols = [c for c in time_cols if c in df_gate_out.columns]
-    
-    if not existing_time_cols:
-        return pd.DataFrame()
-    
-    # Container có ít nhất 1 cột thời gian ra không null
-    mask = df_gate_out[existing_time_cols].notna().any(axis=1)
-    df_giao_xong = df_gate_out[mask]
-    
-    if df_giao_xong.empty:
-        return pd.DataFrame()
-    
-    # Tìm container vẫn còn trong tồn mới
-    set_giao_xong = set(df_giao_xong[Col.CONTAINER])
-    set_ton_moi = set(df_ton_moi[Col.CONTAINER])
-    
-    cont_van_ton = set_giao_xong & set_ton_moi
-    
-    if cont_van_ton:
-        df_result = df_giao_xong[df_giao_xong[Col.CONTAINER].isin(cont_van_ton)].copy()
-        df_result['LoaiBatThuong'] = 'TH4 - Gate Out XONG nhưng VẪN TỒN BÃI (Cần kiểm tra)'
-        logging.warning(f"[TH4] {len(cont_van_ton)} container Gate Out xong nhưng vẫn tồn bãi.")
-        return df_result
-    
-    return pd.DataFrame()
+    flagged = latest.loc[
+        latest[Col.SOURCE_KEY].eq("gate_out") & latest[Col.CONTAINER].isin(closing[Col.CONTAINER])
+    ].copy()
+    if not flagged.empty:
+        flagged["LoaiBatThuong"] = "TH4 - Gate Out XONG nhưng VẪN TỒN BÃI (Cần kiểm tra)"
+    return flagged
 
 
 def check_th5_wrong_method_display(

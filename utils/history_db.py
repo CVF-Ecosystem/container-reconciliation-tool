@@ -58,7 +58,14 @@ class HistoryDatabase:
     
     DB_FILENAME = "reconciliation_history.db"
     
-    def __init__(self, output_dir: Path, *, read_only: bool = False, migrate_legacy: bool = False):
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        read_only: bool = False,
+        migrate_legacy: bool = False,
+        resolve_publication: bool = True,
+    ):
         """
         Initialize the history database.
         
@@ -66,9 +73,12 @@ class HistoryDatabase:
             output_dir: Directory where the database file will be stored.
             read_only: Open the current state without creating or migrating it.
             migrate_legacy: Allow schema conversion on a separate staged copy.
+            resolve_publication: Disable when the caller already selected a state directory.
         """
         from core.rc_publish import current_state
-        self.db_path = current_state(output_dir) / self.DB_FILENAME
+        self.output_dir = Path(output_dir)
+        state_dir = current_state(self.output_dir) if resolve_publication else self.output_dir
+        self.db_path = state_dir / self.DB_FILENAME
         self._read_only = read_only
         if not read_only:
             self._init_database(migrate_legacy=migrate_legacy)
@@ -693,7 +703,7 @@ class HistoryDatabase:
             df.insert(0, 'STT', range(1, len(df) + 1))
         
         if output_path is None:
-            output_path = self.db_path.parent / f"Danh_sach_ton_bai_{start_str}_to_{end_str}.xlsx"
+            output_path = self.output_dir / f"Danh_sach_ton_bai_{start_str}_to_{end_str}.xlsx"
         
         from utils.rc_excel import write_text_excel
         write_text_excel(df, output_path)
@@ -803,7 +813,7 @@ class HistoryDatabase:
             df_transactions.insert(0, 'STT', range(1, len(df_transactions) + 1))
         
         if output_path is None:
-            output_path = self.db_path.parent / f"Lich_su_container_{container_id}.xlsx"
+            output_path = self.output_dir / f"Lich_su_container_{container_id}.xlsx"
         
         with pd.ExcelWriter(output_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             df_snapshots.to_excel(writer, sheet_name='Tồn bãi theo ngày', index=False)

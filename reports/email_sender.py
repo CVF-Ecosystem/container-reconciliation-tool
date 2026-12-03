@@ -4,6 +4,7 @@
 import smtplib
 import logging
 import json
+from io import BytesIO
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
@@ -224,6 +225,51 @@ def get_email_template(operator_name: str, date_str: str,
     return html
 
 
+def _read_carrier_attachment(path, label, operator_name, date_str, max_size_mb):
+    from openpyxl import load_workbook
+    from reports.carrier_scope import CarrierRegistry
+
+    registry = CarrierRegistry()
+    if operator_name not in registry.profiles or path.name != f'{label} - {operator_name} - {date_str}.xlsx':
+        raise ValueError(f'Sai tên file của hãng {operator_name}.')
+    max_bytes = int(max_size_mb * 1024 * 1024)
+    with path.open('rb') as source:
+        content = source.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise ValueError(f'File {path.name} vượt giới hạn kích thước.')
+
+    layouts = {
+        'BIEN DONG': {'BIEN DONG': ('Số Container', 'Hãng KT')},
+        'TON BAI': {
+            'TON BAI': ('Container', 'Hãng khai thác'),
+            'Stacking': ('Container', 'Hãng khai thác'),
+            'Incoming': ('Số Container', 'Hãng KT'),
+        },
+    }
+    layouts = layouts[label]
+    count = 0
+    book = load_workbook(BytesIO(content), read_only=True, data_only=False)
+    try:
+        if label not in book.sheetnames or not set(book.sheetnames).issubset(layouts):
+            raise ValueError(f'Sai tên sheet trong {path.name}.')
+        for sheet in book.worksheets:
+            id_col, operator_col = layouts[sheet.title]
+            rows = iter(sheet.values)
+            header = next(rows, ())
+            if id_col not in header or operator_col not in header:
+                raise ValueError(f'Thiếu cột nhận diện để xác minh hãng trong {path.name}.')
+            idx, owner_idx = header.index(id_col), header.index(operator_col)
+            for row in rows:
+                if not row[idx] or registry.resolve(row[owner_idx]) != operator_name:
+                    raise ValueError(f'Có dòng chưa xác nhận thuộc hãng {operator_name} trong {path.name}.')
+                count += 1
+    finally:
+        book.close()
+    if count == 0:
+        raise ValueError(f'File {path.name} không có dữ liệu.')
+    return content, count
+
+
 class OperatorEmailSender:
     """Gửi email tự động cho từng hãng tàu với file template."""
     
@@ -263,27 +309,13 @@ class OperatorEmailSender:
                 pass
             self._connection = None
     
-    def _attach_file(self, msg: MIMEMultipart, file_path: Path) -> bool:
-        """Đính kèm file vào email."""
-        try:
-            with open(file_path, 'rb') as f:
-                part = MIMEBase('application', 'octet-stream')
-                part.set_payload(f.read())
-            
-            encoders.encode_base64(part)
-            # Encode filename for non-ASCII characters
-            filename = file_path.name
-            part.add_header(
-                'Content-Disposition',
-                'attachment',
-                filename=('utf-8', '', filename)
-            )
-            msg.attach(part)
-            return True
-        except Exception as e:
-            logging.warning(f"Không thể đính kèm file {file_path}: {e}")
-            return False
-    
+    def _attach_file(self, msg: MIMEMultipart, filename: str, content: bytes) -> None:
+        part = MIMEBase('application', 'octet-stream')
+        part.set_payload(content)
+        encoders.encode_base64(part)
+        part.add_header('Content-Disposition', 'attachment', filename=('utf-8', '', filename))
+        msg.attach(part)
+
     def send_to_operator(
         self,
         operator_name: str,
@@ -328,68 +360,23 @@ class OperatorEmailSender:
             result["message"] = "Chưa cấu hình email gửi"
             return result
         
-        # Check attachments with improved error handling
         attachments = []
-        bien_dong_count = 0
-        ton_bai_count = 0
+        counts = {}
         max_size_mb = op_config.get("max_attachment_size_mb", 20)
-        
-        def safe_get_row_count(filepath: Path) -> int:
-            """Safely get Excel file row count."""
-            try:
-                import pandas as pd
-                # Use nrows to avoid loading entire file
-                test_df = pd.read_excel(filepath, nrows=0)
-                # Now get actual count
-                df = pd.read_excel(filepath)
-                return len(df)
-            except FileNotFoundError:
-                logging.error(f"File not found: {filepath}")
-                return 0
-            except PermissionError:
-                logging.error(f"Permission denied: {filepath}")
-                return 0
-            except Exception as e:
-                logging.warning(f"Cannot read Excel file {filepath.name}: {type(e).__name__} - {e}")
-                return 0
-        
-        if bien_dong_file and bien_dong_file.exists():
-            try:
-                file_size_mb = bien_dong_file.stat().st_size / (1024 * 1024)
-                if file_size_mb > max_size_mb:
-                    logging.warning(f"File {bien_dong_file.name} quá lớn ({file_size_mb:.1f}MB > {max_size_mb}MB), bỏ qua")
-                else:
-                    attachments.append(bien_dong_file)
-                    bien_dong_count = safe_get_row_count(bien_dong_file)
-            except OSError as e:
-                logging.error(f"OS error accessing {bien_dong_file}: {e}")
-        
-        if ton_bai_file and ton_bai_file.exists():
-            try:
-                file_size_mb = ton_bai_file.stat().st_size / (1024 * 1024)
-                if file_size_mb > max_size_mb:
-                    logging.warning(f"File {ton_bai_file.name} quá lớn ({file_size_mb:.1f}MB > {max_size_mb}MB), bỏ qua")
-                else:
-                    attachments.append(ton_bai_file)
-                    ton_bai_count = safe_get_row_count(ton_bai_file)
-            except OSError as e:
-                logging.error(f"OS error accessing {ton_bai_file}: {e}")
-            if file_size_mb > 20:
-                logging.warning(f"File {ton_bai_file.name} quá lớn ({file_size_mb:.1f}MB), bỏ qua")
-            else:
-                attachments.append(ton_bai_file)
-                try:
-                    import pandas as pd
-                    df = pd.read_excel(ton_bai_file, nrows=1000)  # Limit rows for count
-                    ton_bai_count = len(pd.read_excel(ton_bai_file))
-                except Exception as e:
-                    logging.warning(f"Không thể đọc file {ton_bai_file.name}: {e}")
-                    ton_bai_count = 0
-        
+        try:
+            for label, path in (('BIEN DONG', bien_dong_file), ('TON BAI', ton_bai_file)):
+                if path is None:
+                    continue
+                path = Path(path)
+                content, counts[label] = _read_carrier_attachment(path, label, operator_name, date_str, max_size_mb)
+                attachments.append((path.name, content))
+        except Exception as error:
+            result["message"] = f"Không thể xác minh file đính kèm: {error}"
+            return result
         if not attachments:
             result["message"] = "Không có file đính kèm"
             return result
-        
+
         # Create email
         try:
             msg = MIMEMultipart('alternative')
@@ -406,14 +393,14 @@ class OperatorEmailSender:
             template_type = op_config.get("template", "default")
             html_body = get_email_template(
                 operator_name, date_str, 
-                bien_dong_count, ton_bai_count,
+                counts.get('BIEN DONG', 0), counts.get('TON BAI', 0),
                 template_type
             )
             msg.attach(MIMEText(html_body, 'html'))
             
             # Attach files
-            for file_path in attachments:
-                self._attach_file(msg, file_path)
+            for filename, content in attachments:
+                self._attach_file(msg, filename, content)
             
             # Send
             if not self._connection:
@@ -458,11 +445,6 @@ class OperatorEmailSender:
             return results
         
         logging.info(f"=== BẮT ĐẦU GỬI EMAIL CHO {len(export_results)} HÃNG ===")
-        
-        # Connect once, send multiple
-        if not self._connect():
-            logging.error("Không thể kết nối SMTP server")
-            return results
         
         try:
             for operator, files in export_results.items():

@@ -102,20 +102,20 @@ def test_calculate_teus_empty_uses_factor(n_rows):
 
 @given(data_frames(
     columns=[
-        column('text_col', dtype=str),
+        column('text_col', elements=st.text(), dtype=str),
         column('int_col', dtype=int),
     ],
     index=range_indexes(min_size=0, max_size=50)
 ))
 @settings(max_examples=100, suppress_health_check=[HealthCheck.too_slow])
 def test_prepare_df_for_display_never_crashes(df):
-    """prepare_df_for_display should handle any DataFrame without crashing."""
+    """Display preparation should handle mixed numeric and UTF-8 text columns."""
     result = prepare_df_for_display(df)
     assert isinstance(result, pd.DataFrame)
 
 
 @given(data_frames(
-    columns=[column('col', dtype=str)],
+    columns=[column('col', elements=st.text(), dtype=str)],
     index=range_indexes(min_size=1, max_size=20)
 ))
 @settings(max_examples=50)

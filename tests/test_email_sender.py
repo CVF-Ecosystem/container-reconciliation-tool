@@ -3,7 +3,7 @@
 
 import pytest
 from pathlib import Path
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import patch
 import pandas as pd
 import sys
 import os
@@ -145,49 +145,50 @@ class TestOperatorEmailSender:
         assert "file" in result["message"].lower()
     
     @patch('smtplib.SMTP')
-    def test_send_success(self, mock_smtp):
-        """Test gửi thành công (mocked)."""
-        from reports.email_sender import OperatorEmailSender
-        import tempfile
-        
-        # Create temp file
-        with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as f:
-            temp_path = Path(f.name)
-            # Write minimal xlsx
-            pd.DataFrame({'test': [1, 2, 3]}).to_excel(temp_path, index=False)
-        
-        try:
-            # Mock SMTP
-            mock_instance = MagicMock()
-            mock_smtp.return_value.__enter__ = Mock(return_value=mock_instance)
-            mock_smtp.return_value.__exit__ = Mock(return_value=False)
-            
-            sender = OperatorEmailSender(
-                sender_email="test@test.com",
-                sender_password="password"
-            )
-            
-            # Override config to enable sending
-            from reports import email_sender
-            email_sender.OPERATOR_EMAIL_CONFIG["Test Operator"] = {
-                "recipients": ["recipient@test.com"],
-                "cc": [],
-                "enabled": True,
-                "template": "default"
-            }
-            
-            result = sender.send_to_operator(
-                operator_name="Test Operator",
-                date_str="N12.1.2026",
-                ton_bai_file=temp_path,
-                custom_recipients=["recipient@test.com"]
-            )
-            
-            # Clean up test config
-            del email_sender.OPERATOR_EMAIL_CONFIG["Test Operator"]
-            
-        finally:
-            temp_path.unlink()
+    def test_send_success(self, mock_smtp, tmp_path, monkeypatch):
+        from email import message_from_string
+        from config import Col
+        from reports.email_sender import OPERATOR_EMAIL_CONFIG, OperatorEmailSender
+        from reports.email_template_exporter import export_ton_bai_for_operator
+
+        date_str = 'N12.1.2026'
+        operator = 'VIMC Lines'
+        monkeypatch.setitem(OPERATOR_EMAIL_CONFIG, operator, {
+            'recipients': ['recipient@example.com'], 'enabled': True,
+        })
+        stock = pd.DataFrame({Col.CONTAINER: ['SYNTHETIC'], Col.OPERATOR: [' svm ']})
+        path = export_ton_bai_for_operator(stock, operator, date_str, tmp_path)
+        sender = OperatorEmailSender(sender_email='sender@example.com', sender_password='synthetic')
+        result = sender.send_to_operator(operator, date_str, ton_bai_file=path)
+
+        assert result['success']
+        mock_smtp.assert_called_once()
+        smtp = mock_smtp.return_value
+        smtp.sendmail.assert_called_once()
+        _, recipients, message = smtp.sendmail.call_args.args
+        assert recipients == ['recipient@example.com']
+        attachments = [part.get_filename() for part in message_from_string(message).walk() if part.get_filename()]
+        assert attachments == [path.name]
+
+    @patch('smtplib.SMTP')
+    def test_wrong_carrier_attachment_is_rejected_before_connection(self, mock_smtp, tmp_path, monkeypatch):
+        from reports.email_sender import OPERATOR_EMAIL_CONFIG, OperatorEmailSender
+
+        date_str = 'N12.1.2026'
+        operator = 'VIMC Lines'
+        monkeypatch.setitem(OPERATOR_EMAIL_CONFIG, operator, {
+            'recipients': ['recipient@example.com'], 'enabled': True,
+        })
+        path = tmp_path / f'TON BAI - {operator} - {date_str}.xlsx'
+        pd.DataFrame({'Container': ['SYNTHETIC'], 'Hãng khai thác': ['VFC']}).to_excel(
+            path, sheet_name='TON BAI', index=False
+        )
+        sender = OperatorEmailSender(sender_email='sender@example.com', sender_password='synthetic')
+        result = sender.send_to_all_operators({operator: {'ton_bai': path}}, date_str)
+
+        assert not result[operator]['success']
+        assert 'xác minh' in result[operator]['message']
+        mock_smtp.assert_not_called()
 
 
 class TestParallelExport:
@@ -219,8 +220,13 @@ class TestParallelExport:
                 parallel=True  # Test parallel
             )
             
-            # Should have results for at least 1 operator
-            assert len(results) >= 0  # May be 0 if no matching data
+            assert set(results) == {'VIMC Lines', 'Vinafco'}
+            for carrier, expected in [('VIMC Lines', ['CONT001']), ('Vinafco', ['CONT002'])]:
+                path = results[carrier]['ton_bai']
+                assert path.name == f'TON BAI - {carrier} - N12.1.2026.xlsx'
+                with pd.ExcelFile(path) as workbook:
+                    assert workbook.sheet_names == ['TON BAI']
+                assert pd.read_excel(path, sheet_name='TON BAI')['Container'].tolist() == expected
 
 
 if __name__ == '__main__':
