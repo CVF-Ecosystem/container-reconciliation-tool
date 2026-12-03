@@ -5,6 +5,7 @@ import os
 from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from utils.rc_excel import excel_cell_token
 from config import APP_VERSION
 from core.rc_integrity import snapshot_digest, period_for_slot, stock_attribute_issues
 from config import Col
@@ -14,7 +15,7 @@ import pandas as pd
 REQUIRED_REPORTS = {
     '1. SUMMARY.xlsx': {'1_Tong_Hop_Chinh'},
     '2. TON_BAI_CHUAN.xlsx': {'Ton_Chuan'},
-    '3. CHENH_LECH.xlsx': {'Co_Lenh_Chua_Ve', 'Ton_Chua_Co_Lenh', 'Bien_Dong_FE_CFS', 'Sai_Thong_Tin', 'Xuat_Tau_Van_Ton_LOI'},
+    '3. CHENH_LECH.xlsx': {'Co_Lenh_Chua_Ve', 'Ton_Chua_Co_Lenh', 'Bien_Dong_FE_CFS', 'Sai_Thong_Tin', 'Xuat_Tau_Van_Ton_LOI', 'Doi_Hang_Can_Xac_Minh'},
     '4. DAO_CHUYEN_NOI_BAI.xlsx': {'Dao_Chuyen_Vi_Tri', 'Restow_Dang_Cho'},
     '5. BIEN_DONG_CHI_TIET.xlsx': {'Chi_Tiet_Moi_Vao', 'Chi_Tiet_Da_Roi'},
     '6_Ton_Theo_Hang/0_TONG_HOP_TAT_CA.xlsx': {'Tong_Hop'},
@@ -62,12 +63,17 @@ def source_manifest(input_dir, selected, *, source_accounting=None):
     return result
 
 
-def _cell_token(value):
-    return '' if value is None or pd.isna(value) else str(value).strip()
+def _check_sheet_values(name, sheet, header, body, frame):
+    if list(frame.columns) != header:
+        raise RuntimeError(f'{name}/{sheet}: headers differ from computed result')
+    def rows(values):
+        return Counter(tuple(excel_cell_token(value) for value in row) for row in values)
+    if rows(body) != rows(frame.itertuples(index=False, name=None)):
+        raise RuntimeError(f'{name}/{sheet}: values differ from computed result')
 
 
 def inspect_reports(folder, results=None):
-    """Check workbook presence plus content and exact ID multisets for mandatory details."""
+    """Verify required sheets, their computed rows, carrier scope and literal workbook cells."""
     from openpyxl import load_workbook
     folder = Path(folder)
     expected = {}
@@ -79,6 +85,7 @@ def inspect_reports(folder, results=None):
             ('3. CHENH_LECH.xlsx','Co_Lenh_Chua_Ve'): main.get('chenh_lech_am'),
             ('3. CHENH_LECH.xlsx','Ton_Chua_Co_Lenh'): main.get('chenh_lech_duong'),
             ('3. CHENH_LECH.xlsx','Bien_Dong_FE_CFS'): main.get('bien_dong_fe'),
+            ('3. CHENH_LECH.xlsx','Doi_Hang_Can_Xac_Minh'): main.get('operator_mismatch'),
             ('3. CHENH_LECH.xlsx','Sai_Thong_Tin'): main.get('sai_thong_tin'),
             ('3. CHENH_LECH.xlsx','Xuat_Tau_Van_Ton_LOI'): main.get('xuat_tau_van_ton'),
             ('4. DAO_CHUYEN_NOI_BAI.xlsx','Dao_Chuyen_Vi_Tri'): main.get('dao_chuyen_noi_bai'),
@@ -109,14 +116,15 @@ def inspect_reports(folder, results=None):
                         if Col.CONTAINER not in header or Col.CONTAINER not in frame:
                             raise RuntimeError(f'{name}/{sheet}: missing container ID')
                         j = header.index(Col.CONTAINER)
-                        if Counter(_cell_token(r[j]) for r in body) != Counter(_cell_token(v) for v in frame[Col.CONTAINER]):
+                        if Counter(excel_cell_token(r[j]) for r in body) != Counter(excel_cell_token(v) for v in frame[Col.CONTAINER]):
                             raise RuntimeError(f'{name}/{sheet}: container IDs differ from computed result')
+                    if len(frame.columns):
+                        _check_sheet_values(name, sheet, header, body, frame)
                 if sheet in ('1_Tong_Hop_Chinh','Can_Doi') and not body:
                     raise RuntimeError(f'{name}/{sheet}: required summary is empty')
                 if results is not None and sheet == '1_Tong_Hop_Chinh':
                     summary = results['summary_df']
-                    if header[:2] != list(summary.columns[:2]) or [tuple(_cell_token(x) for x in r[:2]) for r in body] != [tuple(_cell_token(x) for x in r) for r in summary.iloc[:,:2].itertuples(index=False,name=None)]:
-                        raise RuntimeError('SUMMARY values differ from computed summary')
+                    _check_sheet_values(name, sheet, header, body, summary)
                 if results is not None and sheet == 'Can_Doi':
                     from config import INBOUND_KEYS, OUTBOUND_KEYS
                     raw = results['main_results']['raw_data']
@@ -127,10 +135,17 @@ def inspect_reports(folder, results=None):
                     bal = {'ton_cu': old, 'nhap':n_in, 'xuat':n_out, 'ton_moi_du_kien':theory, 'ton_moi_thuc_te':new, 'chenh_lech':new-theory}
                     actual = {str(r[0]): r[1] for r in body if len(r)>1}
                     mapping = {'Tồn cũ':'ton_cu','Nhập (Gate In + Nhập tàu)':'nhap','Xuất (Gate Out + Xuất tàu)':'xuat','Tồn mới dự kiến':'ton_moi_du_kien','Tồn mới thực tế':'ton_moi_thuc_te','Chênh lệch':'chenh_lech'}
-                    if any(actual.get(k) != bal[v] for k,v in mapping.items()):
+                    bal['status'] = '✅ CÂN ĐỐI' if theory == new else '❌ CHƯA CÂN ĐỐI'
+                    mapping['Trạng thái'] = 'status'
+                    if len(body) != len(mapping) or any(actual.get(k) != bal[v] for k,v in mapping.items()):
                         raise RuntimeError('Movement balance values differ from computed balance')
         finally:
             book.close()
+    if results is not None:
+        from reports.report_generator import inspect_carrier_reports
+        issues = inspect_carrier_reports(folder, results)
+        if issues:
+            raise RuntimeError('Carrier reports: ' + '; '.join(issues))
     files = sorted(folder.rglob('*.xlsx'))
     for path in files:
         book = load_workbook(path, read_only=True, data_only=False)
@@ -151,7 +166,11 @@ def data_status(ctx):
         issues.append('Missing opening stock evidence')
     if ctx.period_start is None or ctx.period_end is None:
         return 'PREVIEW_ONLY'
-    if issues or any(counts.get(k, 0) for k in ('chenh_lech_am','chenh_lech_duong','sai_thong_tin','operator_mismatch','duplicates_found','xuat_tau_van_ton')):
+    actionable_duplicates = counts.get("duplicates_found", 0) > counts.get("explained_documentary_gaps", 0)
+    if issues or actionable_duplicates or any(counts.get(k, 0) for k in (
+        'chenh_lech_am', 'chenh_lech_duong', 'sai_thong_tin', 'operator_mismatch',
+        'xuat_tau_van_ton', 'bien_dong_fe',
+    )):
         return 'REVIEW_REQUIRED'
     return 'NO_KNOWN_EXCEPTION'
 

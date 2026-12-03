@@ -24,15 +24,17 @@ class TestPreparedfForDisplay:
     """Tests for prepare_df_for_display."""
     
     def test_converts_object_columns_to_string(self):
-        """Object columns should be converted to string."""
         df = pd.DataFrame({
             'Name': ['Alice', None, 'Bob'],
-            'Count': [1, 2, 3]
+            'Mixed': pd.Series([7, pd.NaT, 'VMC'], dtype=object),
+            'Count': [1, 2, 3],
         })
         result = prepare_df_for_display(df)
-        assert result['Name'].dtype == object  # string type
-        assert 'nan' not in result['Name'].values
-    
+        assert result['Name'].tolist() == ['Alice', '', 'Bob']
+        assert result['Mixed'].tolist() == ['7', '', 'VMC']
+        pd.testing.assert_series_equal(result['Count'], df['Count'])
+        assert pd.isna(df.at[1, 'Name'])
+
     def test_none_returns_empty_dataframe(self):
         """None input should return empty DataFrame."""
         result = prepare_df_for_display(None)

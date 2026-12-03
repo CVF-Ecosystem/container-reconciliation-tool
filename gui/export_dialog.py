@@ -1,12 +1,17 @@
 # File: gui/export_dialog.py
 """Dialog xuất báo cáo theo hãng tàu với time slot"""
 
+import calendar
+from datetime import datetime
+import hashlib
+from io import BytesIO
+import logging
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import tkinter as tk
 from tkinter import messagebox
-import logging
-from datetime import datetime
-import calendar
-import os
+
 import pandas as pd
 
 try:
@@ -16,8 +21,39 @@ except ImportError:
     pass
 
 import config
-from config import Col, OPERATOR_MAPPING
+from core.rc_integrity import period_for_slot
+from core.rc_publish import current_publication
+from reports.carrier_scope import CarrierRegistry
+from reports.email_template_exporter import write_template_workbook
 from utils.gui_translator import t
+from utils.rc_excel import report_io_path
+
+
+SHIFT_SLOTS = {"morning": "8H", "afternoon": "15H", "full": None}
+SHIFT_SUFFIXES = {"morning": "Ca_Sang", "afternoon": "Ca_Chieu", "full": "Ca_Ngay"}
+
+
+def _published_carrier_sheets(output_dir, profile, period, slot):
+    """Read the exact checked workbook for the current published period."""
+    publication = current_publication(output_dir)
+    if publication is None:
+        raise ValueError("Chưa có kết quả công bố. Hãy chạy đối soát cho kỳ đã chọn.")
+    report_dir = report_io_path(publication.report_folder)
+    manifest = publication.manifest
+    published_period = tuple(
+        datetime.fromisoformat(manifest[key]) for key in ("period_start", "period_end")
+    )
+    if manifest.get("time_slot") != slot or published_period != period:
+        raise ValueError("Kết quả hiện tại không thuộc ngày và ca đã chọn. Hãy chạy đối soát cho kỳ đó.")
+
+    relative = f"6_Ton_Theo_Hang/{profile.stock_filename}"
+    expected_hash = manifest.get("reports", {}).get(relative)
+    if not expected_hash:
+        return {}
+    contents = (report_dir / relative).read_bytes()
+    if hashlib.sha256(contents).hexdigest() != expected_hash:
+        raise ValueError("Tệp theo hãng đã thay đổi sau khi đối soát. Hãy tạo lại báo cáo.")
+    return pd.read_excel(BytesIO(contents), sheet_name=None, dtype=object, keep_default_na=False)
 
 
 class HangTauExportDialog(ttkb.Toplevel):
@@ -43,19 +79,11 @@ class HangTauExportDialog(ttkb.Toplevel):
         hang_frame = ttkb.LabelFrame(main_frame, text=t("gui_hang_tau_select"), padding=10)
         hang_frame.pack(fill="x", pady=(0, 10))
         
-        self.hang_var = tk.StringVar(value="VMC")
-        hang_options = [
-            (t("gui_hang_tau_vimc"), "VMC"),
-            (t("gui_hang_tau_vosco"), "VOC"),
-            (t("gui_hang_tau_vinafco"), "VFC"),
-            (t("gui_hang_tau_vanson"), "VSS"),
-            (t("gui_hang_tau_vinaline"), "VNL"),
-            (t("gui_hang_tau_other"), "DEFAULT")
-        ]
-        
-        for text, value in hang_options:
+        self.carriers = CarrierRegistry()
+        self.hang_var = tk.StringVar(value=next(iter(self.carriers.profiles), ""))
+        for name in self.carriers.profiles:
             ttkb.Radiobutton(
-                hang_frame, text=text, variable=self.hang_var, value=value,
+                hang_frame, text=name, variable=self.hang_var, value=name,
                 bootstyle="info-toolbutton"
             ).pack(anchor="w", pady=3)
         
@@ -70,11 +98,14 @@ class HangTauExportDialog(ttkb.Toplevel):
             (t("gui_hang_tau_fullday"), "full")
         ]
         
+        self.shift_buttons = {}
         for text, value in ca_options:
-            ttkb.Radiobutton(
+            button = ttkb.Radiobutton(
                 self.ca_frame, text=text, variable=self.ca_var, value=value,
                 bootstyle="success-toolbutton"
-            ).pack(anchor="w", pady=3)
+            )
+            button.pack(anchor="w", pady=3)
+            self.shift_buttons[value] = button
         
         # Date selection with calendar button
         date_frame = ttkb.LabelFrame(main_frame, text=t("gui_hang_tau_date"), padding=10)
@@ -101,6 +132,7 @@ class HangTauExportDialog(ttkb.Toplevel):
         
         # Bind event to show/hide ca selection
         self.hang_var.trace_add('write', self.on_hang_change)
+        self.on_hang_change()
     
     def show_calendar(self):
         """Show calendar popup to select date - Custom implementation"""
@@ -203,228 +235,91 @@ class HangTauExportDialog(ttkb.Toplevel):
                     bootstyle=INFO).pack(pady=10)
     
     def on_hang_change(self, *args):
-        """Show/hide ca selection based on selected hang"""
-        if self.hang_var.get() in ["VMC", "SVM"]:
-            self.ca_frame.pack(fill="x", pady=(0, 10))
-        else:
-            self.ca_var.set("full")  # Reset to full day
-    
+        profile = self.carriers.profiles.get(self.hang_var.get())
+        split = profile is not None and profile.time_policy().get("mode") == "split"
+        for shift in ("morning", "afternoon"):
+            self.shift_buttons[shift].configure(state="normal" if split else "disabled")
+        if not split:
+            self.ca_var.set("full")
+
     def export_report(self):
-        """Export report for selected hang and time slot - V5.1.5 Fixed"""
-        hang = self.hang_var.get()
+        """Export only the selected carrier's checked rows for the published period."""
+        name = self.hang_var.get()
         ca = self.ca_var.get()
         date_str = self.date_var.get()
-        
         try:
-            target_date = datetime.strptime(date_str, '%d-%m-%Y')
+            target_date = datetime.strptime(date_str, "%d-%m-%Y").date()
         except ValueError:
             messagebox.showerror(t("msg_title_error"), t("gui_export_invalid_date"), parent=self)
             return
-        
-        # Get time slot info
-        try:
-            from utils.time_slot_filter import get_time_range_for_date
-            start_dt, end_dt = get_time_range_for_date(hang, target_date, ca)
-            time_range_str = f"{start_dt.strftime('%d/%m %H:%M')} - {end_dt.strftime('%d/%m %H:%M')}"
-        except ImportError:
-            time_range_str = "N/A"
-            start_dt, end_dt = None, None
-        
-        # Show confirmation
-        msg = t("gui_hang_tau_confirm").format(hang, ca, date_str, time_range_str)
-        
-        if not messagebox.askyesno(t("msg_title_confirm"), msg, parent=self):
+
+        profile = self.carriers.profiles.get(name)
+        if profile is None:
+            messagebox.showerror(t("msg_title_error"), "Hãy chọn một hãng đã được đăng ký.", parent=self)
             return
-        
-        # Find latest report folder
+        slot = SHIFT_SLOTS[ca]
+        period = period_for_slot(target_date, slot)
+        start, end = period
+        time_range = f"{start:%d/%m %H:%M} - {end:%d/%m %H:%M}"
+        confirmation = t("gui_hang_tau_confirm").format(name, ca, date_str, time_range)
+        if not messagebox.askyesno(t("msg_title_confirm"), confirmation, parent=self):
+            return
+
         try:
             output_dir = config.OUTPUT_DIR
-            report_folders = [f for f in output_dir.iterdir() if f.is_dir() and f.name.startswith("Report_")]
-            
-            if not report_folders:
-                messagebox.showwarning(t("msg_title_warning"), t("gui_export_no_report"), parent=self)
+            sheets = _published_carrier_sheets(output_dir, profile, period, slot)
+            if not sheets:
+                messagebox.showwarning(t("msg_title_warning"), "Kỳ đã chọn không có dữ liệu đủ điều kiện xuất cho hãng này.", parent=self)
                 return
-            
-            latest_folder = sorted(report_folders, key=lambda x: x.name, reverse=True)[0]
-            
-            # Map hang code to Lines name và operator codes
-            hang_to_lines = {
-                "VMC": "VIMC_Lines", "SVM": "VIMC_Lines", "VLC": "VIMC_Lines",
-                "VOC": "Vosco", "SVC": "Vosco",
-                "VFC": "Vinafco", "SVF": "Vinafco",
-                "VSS": "Van_Son", "SVS": "Van_Son",
-                "VNL": "Vinaline",
-                "DEFAULT": "Hang_Khac"
-            }
-            
-            # Lấy list operator codes thuộc hãng này
-            lines_name = hang_to_lines.get(hang, "Hang_Khac")
-            operator_codes = OPERATOR_MAPPING.get(lines_name, [hang])
-            
-            # Create export folder
-            export_folder = output_dir / "Export_Theo_Hang"
-            export_folder.mkdir(exist_ok=True)
-            
-            # Generate export filename
-            ca_suffix = {"morning": "Ca_Sang", "afternoon": "Ca_Chieu", "full": "Ca_Ngay"}
-            file_date_str = target_date.strftime('%Y-%m-%d')
-            export_filename = f"{lines_name}_{file_date_str}_{ca_suffix.get(ca, 'full')}.xlsx"
-            export_path = export_folder / export_filename
-            
-            # ===== V5.1.5: ĐỌC TỪ FILE BIEN_DONG_CHI_TIET ĐỂ CÓ THỜI GIAN =====
-            bien_dong_file = latest_folder / "5. BIEN_DONG_CHI_TIET.xlsx"
-            hang_file = latest_folder / "6_Ton_Theo_Hang" / f"TON_{lines_name}.xlsx"
-            
-            # Đọc biến động chi tiết (có thời gian)
-            df_vao_full = pd.DataFrame()
-            df_ra_full = pd.DataFrame()
-            
-            if bien_dong_file.exists():
-                try:
-                    df_vao_full = pd.read_excel(bien_dong_file, sheet_name="Chi_Tiet_Moi_Vao")
-                    df_ra_full = pd.read_excel(bien_dong_file, sheet_name="Chi_Tiet_Da_Roi")
-                except Exception as e:
-                    logging.warning(f"Không đọc được BIEN_DONG_CHI_TIET: {e}")
-            
-            # Đọc tồn cũ/mới từ file theo hãng
-            df_ton_cu = pd.DataFrame()
-            df_ton_moi = pd.DataFrame()
-            
-            if hang_file.exists():
-                try:
-                    df_ton_cu = pd.read_excel(hang_file, sheet_name="Ton_Cu")
-                    df_ton_moi = pd.read_excel(hang_file, sheet_name="Ton_Moi")
-                except Exception as e:
-                    logging.warning(f"Không đọc được file hãng: {e}")
-            
-            # Filter biến động theo hãng tàu
-            if not df_vao_full.empty and Col.OPERATOR in df_vao_full.columns:
-                df_vao_hang = df_vao_full[df_vao_full[Col.OPERATOR].isin(operator_codes)].copy()
-            else:
-                df_vao_hang = pd.DataFrame()
-            
-            if not df_ra_full.empty and Col.OPERATOR in df_ra_full.columns:
-                df_ra_hang = df_ra_full[df_ra_full[Col.OPERATOR].isin(operator_codes)].copy()
-            else:
-                df_ra_hang = pd.DataFrame()
-            
-            # ===== FILTER THEO TIME SLOT =====
-            if ca != "full" and start_dt and end_dt:
-                time_cols = ['ThoiDiemGiaoDich', 'Xe vào cổng', 'Container vào bãi', 'Ngày nhập bãi']
-                
-                # Filter VÀO
-                if not df_vao_hang.empty:
-                    filtered = False
-                    for col in time_cols:
-                        if col in df_vao_hang.columns:
-                            df_vao_hang['_time'] = pd.to_datetime(df_vao_hang[col], errors='coerce')
-                            df_vao_hang = df_vao_hang[
-                                (df_vao_hang['_time'] >= start_dt) & (df_vao_hang['_time'] < end_dt)
-                            ]
-                            df_vao_hang = df_vao_hang.drop(columns=['_time'])
-                            filtered = True
-                            logging.info(f"[Export] Filter VÀO theo '{col}': {len(df_vao_hang)} records")
-                            break
-                    if not filtered:
-                        logging.warning("[Export] Không tìm thấy cột thời gian để filter VÀO")
-                
-                # Filter RA
-                time_cols_ra = ['ThoiDiemGiaoDich', 'Xe ra cổng', 'Container ra bãi', 'Ngày ra bãi']
-                if not df_ra_hang.empty:
-                    filtered = False
-                    for col in time_cols_ra:
-                        if col in df_ra_hang.columns:
-                            df_ra_hang['_time'] = pd.to_datetime(df_ra_hang[col], errors='coerce')
-                            df_ra_hang = df_ra_hang[
-                                (df_ra_hang['_time'] >= start_dt) & (df_ra_hang['_time'] < end_dt)
-                            ]
-                            df_ra_hang = df_ra_hang.drop(columns=['_time'])
-                            filtered = True
-                            logging.info(f"[Export] Filter RA theo '{col}': {len(df_ra_hang)} records")
-                            break
-                    if not filtered:
-                        logging.warning("[Export] Không tìm thấy cột thời gian để filter RA")
-            
-            # Gom biến động
-            df_bien_dong = pd.DataFrame()
-            if not df_vao_hang.empty or not df_ra_hang.empty:
-                bd_list = []
-                if not df_vao_hang.empty:
-                    df_v = df_vao_hang.copy()
-                    df_v['Loai_BD'] = 'VÀO'
-                    bd_list.append(df_v)
-                if not df_ra_hang.empty:
-                    df_r = df_ra_hang.copy()
-                    df_r['Loai_BD'] = 'RA'
-                    bd_list.append(df_r)
-                df_bien_dong = pd.concat(bd_list, ignore_index=True)
-            
-            # Tạo summary
-            count_ton_cu = len(df_ton_cu)
-            count_ton_moi = len(df_ton_moi)
-            count_vao = len(df_vao_hang)
-            count_ra = len(df_ra_hang)
-            
-            summary_data = {
-                'Hạng mục': [
-                    f'📊 Tồn Cũ ({lines_name})',
-                    f'📊 Tồn Mới ({lines_name})',
-                    f'📥 VÀO trong ca ({ca_suffix.get(ca, "full")})',
-                    f'📤 RA trong ca ({ca_suffix.get(ca, "full")})',
-                    '━━━━━━━━━━━━━━━━━━━━',
-                    f'⏰ Time range: {time_range_str}',
-                    f'📅 Ngày: {date_str}',
-                    f'🏢 Hãng: {lines_name} ({", ".join(operator_codes)})'
+
+            opening = sheets.get("Ton_Cu", pd.DataFrame())
+            closing = sheets.get("Ton_Moi", pd.DataFrame())
+            movements = sheets.get("Bien_Dong", pd.DataFrame(columns=["Loai_BD"]))
+            arrivals = movements[movements["Loai_BD"].eq("VÀO")]
+            departures = movements[movements["Loai_BD"].eq("RA")]
+            suffix = SHIFT_SUFFIXES[ca]
+            summary = pd.DataFrame({
+                "Hạng mục": [
+                    f"📊 Tồn Cũ ({name})",
+                    f"📊 Tồn Mới ({name})",
+                    f"📥 VÀO trong ca ({suffix})",
+                    f"📤 RA trong ca ({suffix})",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"⏰ Time range: {time_range}",
+                    f"📅 Ngày: {date_str}",
+                    f"🏢 Hãng: {name} ({', '.join(profile.aliases)})",
                 ],
-                'Số lượng': [
-                    count_ton_cu,
-                    count_ton_moi,
-                    count_vao,
-                    count_ra,
-                    '',
-                    '',
-                    '',
-                    ''
-                ]
-            }
-            df_summary = pd.DataFrame(summary_data)
-            
-            # Write to export file
-            with pd.ExcelWriter(export_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
-                df_summary.to_excel(writer, sheet_name="Tong_Hop", index=False)
-                
-                if not df_ton_cu.empty:
-                    df_ton_cu.to_excel(writer, sheet_name="Ton_Cu", index=False)
-                
-                if not df_ton_moi.empty:
-                    df_ton_moi.to_excel(writer, sheet_name="Ton_Moi", index=False)
-                
-                if not df_bien_dong.empty:
-                    df_bien_dong.to_excel(writer, sheet_name="Bien_Dong", index=False)
-                
-                if not df_vao_hang.empty:
-                    df_vao_hang.to_excel(writer, sheet_name="Chi_Tiet_VAO", index=False)
-                
-                if not df_ra_hang.empty:
-                    df_ra_hang.to_excel(writer, sheet_name="Chi_Tiet_RA", index=False)
-            
-            logging.info(f"[Export] Đã xuất file: {export_path}")
-            
-            # Show success and open folder
-            result = messagebox.askyesno(
+                "Số lượng": [len(opening), len(closing), len(arrivals), len(departures), "", "", "", ""],
+            })
+
+            export_folder = output_dir / "Export_Theo_Hang"
+            report_io_path(export_folder).mkdir(exist_ok=True)
+            carrier_slug = profile.stock_filename.removeprefix("TON_").removesuffix(".xlsx")
+            export_filename = f"{carrier_slug}_{target_date.isoformat()}_{suffix}.xlsx"
+            export_path = report_io_path(export_folder / export_filename)
+            export_sheets = {"Tong_Hop": summary}
+            export_sheets.update({
+                name: frame for name, frame in (
+                    ("Ton_Cu", opening), ("Ton_Moi", closing), ("Bien_Dong", movements),
+                    ("Chi_Tiet_VAO", arrivals), ("Chi_Tiet_RA", departures),
+                ) if not frame.empty
+            })
+            with NamedTemporaryFile(dir=export_path.parent, suffix=".xlsx", delete=False) as staging_file:
+                staging_path = Path(staging_file.name)
+            try:
+                write_template_workbook(staging_path, export_sheets)
+                staging_path.replace(export_path)
+            finally:
+                staging_path.unlink(missing_ok=True)
+
+            logging.info("[Export] Đã xuất file: %s", export_path)
+            if messagebox.askyesno(
                 "✅ Thành công",
-                f"Đã xuất báo cáo:\n\n"
-                f"📁 {export_filename}\n"
-                f"🏢 Hãng: {lines_name}\n"
-                f"⏰ Ca: {ca_suffix.get(ca, 'full')}\n"
-                f"🕐 {time_range_str}\n\n"
-                f"Bạn có muốn mở thư mục không?",
-                parent=self
-            )
-            
-            if result:
+                f"Đã xuất báo cáo:\n\n📁 {export_filename}\n🏢 Hãng: {name}\n"
+                f"⏰ Ca: {suffix}\n🕐 {time_range}\n\nBạn có muốn mở thư mục không?",
+                parent=self,
+            ):
                 os.startfile(str(export_folder))
-            
-        except Exception as e:
-            logging.error(f"[Export] Lỗi: {e}")
-            messagebox.showerror("Lỗi", f"Không thể xuất báo cáo:\n{e}", parent=self)
+        except Exception as error:
+            logging.error("[Export] Lỗi: %s", error)
+            messagebox.showerror(t("msg_title_error"), f"Không thể xuất báo cáo.\n{error}", parent=self)

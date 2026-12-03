@@ -426,67 +426,24 @@ def generate_full_movement_report(
 
 def create_vosco_movement_summary(
     file_dfs: Dict[str, pd.DataFrame],
-    exclude_soc: bool = True
+    exclude_soc: bool = True,
+    *,
+    scope=None,
 ) -> pd.DataFrame:
-    """
-    Tạo bảng tổng hợp biến động riêng cho VOSCO.
-    
-    Args:
-        file_dfs: Dict chứa các DataFrame theo source_key
-        exclude_soc: Nếu True, loại bỏ container SOC (mã SVC), chỉ tính COC (mã VOC)
-        
-    Returns:
-        DataFrame bảng tổng hợp biến động cho VOSCO (chỉ COC)
-    """
-    logging.info("=" * 60)
-    logging.info("TẠO BẢNG TỔNG HỢP BIẾN ĐỘNG VOSCO (CHỈ COC - LOẠI TRỪ SOC)")
-    logging.info("=" * 60)
-    
-    # Define VOSCO operator codes
-    # VOC = Container do hãng sở hữu (COC - Carrier-Owned Container)
-    # SVC = Container của chủ hàng (SOC - Shipper-Owned Container)
-    vosco_codes = ['VOC']
-    if not exclude_soc:
-        vosco_codes.append('SVC')
-    
-    logging.info(f"[VOSCO] Filter theo mã: {vosco_codes}")
-    
-    # Create filtered file_dfs for Vosco only
-    vosco_dfs = {}
-    for key, df in file_dfs.items():
-        if df.empty:
-            vosco_dfs[key] = df
-            continue
-        
-        # Find operator column
-        operator_col = None
-        for col in [Col.OPERATOR, 'Hãng khai thác', 'Hãng KT', 'Lines']:
-            if col in df.columns:
-                operator_col = col
-                break
-        
-        if operator_col:
-            # Filter for VOSCO operator codes only
-            filtered = df[df[operator_col].isin(vosco_codes)].copy()
-            vosco_dfs[key] = filtered
-            if not filtered.empty:
-                logging.info(f"  [{key}] VOSCO COC: {len(filtered)} containers")
-        else:
-            vosco_dfs[key] = pd.DataFrame()  # No operator column = empty
-    
-    # Generate movement summary using filtered data
-    df_vosco_summary = create_movement_summary(vosco_dfs)
-    
-    # Add header row to indicate this is VOSCO-specific
-    header_row = pd.DataFrame([{
-        'Hạng mục': '=== VOSCO - CHỈ TÍNH COC (LOẠI TRỪ SOC) ===',
-        '20E': '', '20F': '', '40E': '', '40F': '', 'Other': '', 'Total': ''
+    """Apply the existing VOC-only summary rule after shared carrier scoping."""
+    from reports.carrier_scope import build_carrier_scope, carrier_token
+
+    scope = build_carrier_scope(file_dfs) if scope is None else scope
+    carrier = scope.carriers.get('Vosco')
+    scoped_frames = carrier.source_frames if carrier is not None else {}
+    if exclude_soc:
+        scoped_frames = {
+            key: frame.loc[frame[Col.OPERATOR].map(carrier_token).eq('voc')]
+            for key, frame in scoped_frames.items()
+        }
+    summary = create_movement_summary(scoped_frames)
+    label = '=== VOSCO - CHỈ TÍNH COC (LOẠI TRỪ SOC) ===' if exclude_soc else '=== VOSCO - COC VÀ SOC ==='
+    header = pd.DataFrame([{
+        'Hạng mục': label, '20E': '', '20F': '', '40E': '', '40F': '', 'Other': '', 'Total': ''
     }])
-    
-    df_result = pd.concat([header_row, df_vosco_summary], ignore_index=True)
-    
-    logging.info("=" * 60)
-    logging.info("HOÀN THÀNH BẢNG TỔNG HỢP VOSCO")
-    logging.info("=" * 60)
-    
-    return df_result
+    return pd.concat([header, summary], ignore_index=True)

@@ -12,6 +12,7 @@ Usage:
 """
 
 import logging
+import pandas as pd
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from datetime import datetime
@@ -41,7 +42,6 @@ def profile_excel_loading(file_path: Path, **read_kwargs) -> Dict[str, Any]:
         - columns: Number of columns
         - file_size_mb: File size in MB
     """
-    import pandas as pd
     
     file_size_mb = file_path.stat().st_size / (1024 * 1024) if file_path.exists() else 0
     
@@ -79,7 +79,6 @@ def profile_dataframe_operations(df, operations: List[str] = None) -> Dict[str, 
     Returns:
         Dictionary with timing for each operation
     """
-    import pandas as pd
     
     if operations is None:
         operations = ['sort', 'filter', 'groupby', 'copy']
@@ -126,7 +125,6 @@ def profile_reconciliation_logic(
     Returns:
         Dictionary with profiling results for reconciliation steps
     """
-    import pandas as pd
     
     results = {
         "ton_moi_rows": len(df_ton_moi),
@@ -184,7 +182,6 @@ def profile_report_generation(
     Returns:
         Dictionary with timing results
     """
-    import pandas as pd
     
     results = {"rows": len(df), "columns": len(df.columns)}
     
@@ -214,7 +211,6 @@ def run_performance_analysis(
     Returns:
         Dictionary with comprehensive performance analysis results
     """
-    import pandas as pd
     
     clear_profiling_results()
     

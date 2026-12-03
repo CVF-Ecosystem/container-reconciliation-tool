@@ -270,12 +270,10 @@ class TestAPIServer:
         """Test that API endpoints are defined."""
         from api.server import app
         
-        routes = [route.path for route in app.routes]
-        
-        assert "/" in routes
-        assert "/health" in routes
-        assert "/status" in routes
-        assert "/reconcile" in routes
+        paths = app.openapi()["paths"]
+        for path in ("/", "/health", "/status"):
+            assert "get" in paths[path]
+        assert "post" in paths["/reconcile"]
 
 
 class TestPerformanceProfiler:

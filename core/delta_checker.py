@@ -4,46 +4,92 @@ from pathlib import Path
 import logging
 from typing import Dict
 
-def find_latest_report_folder(output_dir: Path, current_report_folder_name: str) -> Path | None:
-    """Tìm thư mục báo cáo gần nhất trước đó."""
+def _previous_summary(output_dir: Path, current_report_folder_name: str,
+                      current_timestamp=None, current_slot=None):
+    """Find the latest earlier business period in the published history snapshot.
+
+    No timestamp means there is no trustworthy period to compare. Same-date,
+    same-slot reruns are excluded; a backfill never sees a later period.
+    """
     try:
-        report_folders = [d for d in output_dir.iterdir() if d.is_dir() and d.name.startswith('Report_')]
-        report_folders = [d for d in report_folders if d.name != current_report_folder_name]
-        if not report_folders:
-            return None
-        # Compare only published runs. mtime is run order, not the locale-dependent DD.MM.YYYY string.
+        import hashlib
         import json
-        from core.rc_publish import current_state
-        from utils.history_db import HistoryDatabase
         import sqlite3
-        db = current_state(output_dir) / HistoryDatabase.DB_FILENAME
+        from contextlib import closing
+        from core.rc_publish import current_publication
+        from utils.history_db import HistoryDatabase
+
+        output_dir = Path(output_dir).resolve()
+        if current_timestamp is None:
+            current_folder = (output_dir / current_report_folder_name).resolve()
+            current_manifest = (current_folder / 'run_manifest.json').resolve()
+            if (not current_folder.is_relative_to(output_dir) or current_folder == output_dir or
+                    not current_manifest.is_relative_to(current_folder)):
+                return None
+            identity = json.loads(current_manifest.read_text(encoding='utf-8'))
+            if not identity.get('run_id') or not identity.get('business_timestamp'):
+                return None
+            current_timestamp = identity.get('period_end') or identity['business_timestamp']
+            current_slot = identity.get('time_slot')
+        current = pd.Timestamp(current_timestamp)
+        publication = current_publication(output_dir)
+        if publication is None:
+            return None
+        db = (publication.state_dir / HistoryDatabase.DB_FILENAME).resolve()
+        if not db.is_relative_to(output_dir):
+            return None
         if not db.is_file():
             return None
-        with sqlite3.connect(db) as conn:
-            published = {Path(row[0]).resolve() for row in conn.execute('SELECT report_folder FROM runs') if row[0]}
-        valid = []
-        for folder in report_folders:
+        with closing(sqlite3.connect(f'{db.as_uri()}?mode=ro', uri=True)) as conn:
+            rows = conn.execute('SELECT id, run_timestamp, report_folder, time_slot FROM runs').fetchall()
+        eligible = []
+        for row_id, timestamp, folder_name, slot in rows:
             try:
-                manifest = folder / 'run_manifest.json'
-                if folder.resolve() in published and manifest.is_file() and json.loads(manifest.read_text(encoding='utf-8')).get('status') == 'SUCCESS':
-                    valid.append(folder)
-            except (OSError, ValueError):
+                folder = Path(folder_name).resolve()
+                if not folder.is_relative_to(output_dir) or folder.name == current_report_folder_name:
+                    continue
+                business_time = pd.Timestamp(timestamp)
+                if business_time >= current or (business_time.date() == current.date() and slot == current_slot):
+                    continue
+                eligible.append((business_time, row_id, folder, slot))
+            except (OSError, ValueError, TypeError, KeyError):
                 continue
-        if not valid:
+        if not eligible:
             return None
-        latest_folder = max(valid, key=lambda d: (d / 'run_manifest.json').stat().st_mtime_ns)
-        return latest_folder
+        business_time, _, folder, slot = max(eligible, key=lambda item: (item[0], item[1]))
+        manifest = (folder / 'run_manifest.json').resolve()
+        summary = (folder / '1. SUMMARY.xlsx').resolve()
+        if not manifest.is_relative_to(folder) or not summary.is_relative_to(folder):
+            return None
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+        if (data.get('status') != 'SUCCESS' or
+                pd.Timestamp(data['business_timestamp']) != business_time or
+                data.get('time_slot') != slot or
+                pd.Timestamp(data.get('period_end') or data['business_timestamp']) >= current):
+            return None
+        expected = data.get('reports', {}).get('1. SUMMARY.xlsx')
+        content = summary.read_bytes()
+        if not expected or hashlib.sha256(content).hexdigest() != expected:
+            return None
+        return folder, content
     except Exception as e:
         logging.error(f"Lỗi khi tìm thư mục báo cáo cũ: {e}")
         return None
 
-def read_summary_from_report(report_folder: Path) -> pd.DataFrame | None:
+
+def find_latest_report_folder(output_dir: Path, current_report_folder_name: str,
+                              current_timestamp=None, current_slot=None) -> Path | None:
+    previous = _previous_summary(output_dir, current_report_folder_name, current_timestamp, current_slot)
+    return previous[0] if previous else None
+
+def read_summary_from_report(report_folder: Path, content=None) -> pd.DataFrame | None:
     """Đọc file 0. Summary.xlsx từ một thư mục báo cáo."""
     summary_path = report_folder / "1. SUMMARY.xlsx"
     if not summary_path.exists():
         return None
     try:
-        df = pd.read_excel(summary_path, sheet_name='1_Tong_Hop_Chinh').set_index('Hang muc')
+        from io import BytesIO
+        df = pd.read_excel(BytesIO(content) if content is not None else summary_path, sheet_name='1_Tong_Hop_Chinh').set_index('Hang muc')
         return df
     except Exception as e:
         logging.error(f"Lỗi khi đọc file summary cũ từ {summary_path}: {e}")
@@ -52,19 +98,22 @@ def read_summary_from_report(report_folder: Path) -> pd.DataFrame | None:
 def perform_delta_analysis(
     current_summary_indexed_df: pd.DataFrame, # Đổi tên để rõ ràng hơn
     output_dir: Path, 
-    current_report_folder_name: str
+    current_report_folder_name: str,
+    current_timestamp=None,
+    current_slot=None,
 ) -> pd.DataFrame:
     """Thực hiện phân tích Delta giữa lần chạy hiện tại và lần chạy trước."""
     logging.info("--- BẮT ĐẦU PHÂN TÍCH DELTA (SO SÁNH VỚI LẦN CHẠY TRƯỢC) ---")
     
-    latest_report_folder = find_latest_report_folder(output_dir, current_report_folder_name)
+    previous = _previous_summary(output_dir, current_report_folder_name, current_timestamp, current_slot)
     
-    if not latest_report_folder:
+    if not previous:
         return pd.DataFrame()
+    latest_report_folder, content = previous
         
     logging.info(f"[Delta Analysis] Tìm thấy báo cáo cũ để so sánh: {latest_report_folder.name}")
     
-    df_old_summary = read_summary_from_report(latest_report_folder)
+    df_old_summary = read_summary_from_report(latest_report_folder, content)
     if df_old_summary is None:
         return pd.DataFrame()
 

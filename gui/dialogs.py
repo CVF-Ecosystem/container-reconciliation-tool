@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import messagebox, simpledialog
 import logging
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from datetime import datetime
 import configparser
 import os
@@ -19,6 +20,24 @@ import config
 from utils.gui_translator import gui_translator, t
 
 SETTINGS_FILE = Path("gui_settings.ini")
+
+
+def write_gui_settings(settings, path):
+    """Write GUI preferences without retaining legacy SMTP passwords."""
+    for option in config.SMTP_PASSWORD_OPTIONS:
+        settings.defaults().pop(option, None)
+        if settings.has_section('Email'):
+            settings.remove_option('Email', option)
+    temporary_path = None
+    try:
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                prefix=f'.{path.name}.', suffix='.tmp', delete=False) as settings_file:
+            temporary_path = Path(settings_file.name)
+            settings.write(settings_file)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 class TextHandler(logging.Handler):
@@ -50,9 +69,9 @@ class AppearanceDialog(ttkb.Toplevel):
     def load_current_settings(self):
         """Load current theme and language from settings."""
         try:
-            config_parser = configparser.ConfigParser()
+            config_parser = configparser.ConfigParser(interpolation=None)
             if SETTINGS_FILE.exists():
-                config_parser.read(SETTINGS_FILE)
+                config_parser.read(SETTINGS_FILE, encoding='utf-8')
                 self.theme_var.set(config_parser.get('Appearance', 'theme', fallback='litera'))
                 self.language_var.set(config_parser.get('Appearance', 'language', fallback='vi'))
         except:
@@ -120,9 +139,9 @@ class AppearanceDialog(ttkb.Toplevel):
     def save_and_close(self):
         """Save settings to file and close."""
         try:
-            config_parser = configparser.ConfigParser()
+            config_parser = configparser.ConfigParser(interpolation=None)
             if SETTINGS_FILE.exists():
-                config_parser.read(SETTINGS_FILE)
+                config_parser.read(SETTINGS_FILE, encoding='utf-8')
             
             if 'Appearance' not in config_parser:
                 config_parser['Appearance'] = {}
@@ -130,8 +149,7 @@ class AppearanceDialog(ttkb.Toplevel):
             config_parser['Appearance']['theme'] = self.theme_var.get()
             config_parser['Appearance']['language'] = self.language_var.get()
             
-            with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-                config_parser.write(f)
+            write_gui_settings(config_parser, SETTINGS_FILE)
             
             logging.info("[Appearance] Settings saved")
         except Exception as e:
@@ -149,7 +167,7 @@ class SettingsDialog(ttkb.Toplevel):
         self.geometry("480x580")
         self.transient(parent)
         self.parent_app = parent
-        self.config = configparser.ConfigParser()
+        self.config = configparser.ConfigParser(interpolation=None)
         self.config_path = SETTINGS_FILE
         
         self.schedule_enabled_var = tk.BooleanVar()
@@ -188,7 +206,7 @@ class SettingsDialog(ttkb.Toplevel):
         
         ttkb.Checkbutton(
             email_frame, text=t("gui_settings_enable_email"), 
-            variable=self.email_enabled_var, bootstyle="success-round-toggle"
+            variable=self.email_enabled_var, bootstyle="success-round-toggle", state=tk.DISABLED
         ).pack(anchor="w", pady=5)
         
         grid_frame = ttkb.Frame(email_frame)
@@ -206,8 +224,8 @@ class SettingsDialog(ttkb.Toplevel):
         for i, (label, var) in enumerate(fields.items()):
             ttkb.Label(grid_frame, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=5)
             entry = ttkb.Entry(grid_frame, textvariable=var)
-            if t("gui_settings_smtp_pass") in label:
-                entry.config(show="*", state='disabled')
+            if var is self.smtp_pass_var:
+                entry.config(show="*", state=tk.DISABLED)
             entry.grid(row=i, column=1, sticky="ew", pady=3)
         
         # Save button
@@ -216,7 +234,7 @@ class SettingsDialog(ttkb.Toplevel):
 
     def load_settings(self):
         if self.config_path.exists():
-            self.config.read(self.config_path)
+            self.config.read(self.config_path, encoding='utf-8')
             self.schedule_enabled_var.set(self.config.getboolean('Schedule', 'enabled', fallback=False))
             self.schedule_time_var.set(self.config.get('Schedule', 'run_time', fallback='08:00'))
             self.email_enabled_var.set(False)
@@ -227,25 +245,28 @@ class SettingsDialog(ttkb.Toplevel):
             self.smtp_pass_var.set('')  # RC2: never read stored plaintext
 
     def save_settings(self):
-        # Load existing config to preserve Appearance settings
+        # Reload current preferences so untouched fields reflect the last save.
+        self.config = configparser.ConfigParser(interpolation=None)
         if self.config_path.exists():
-            self.config.read(self.config_path)
+            self.config.read(self.config_path, encoding='utf-8')
         
-        self.config['Schedule'] = {
+        if not self.config.has_section('Schedule'):
+            self.config.add_section('Schedule')
+        self.config['Schedule'].update({
             'enabled': str(self.schedule_enabled_var.get()),
             'run_time': self.schedule_time_var.get()
-        }
-        self.config['Email'] = {
+        })
+        if not self.config.has_section('Email'):
+            self.config.add_section('Email')
+        self.config['Email'].update({
             'enabled': 'False',  # RC2: automatic email disabled
             'recipients': self.recipient_email_var.get(),
             'smtp_server': self.smtp_server_var.get(),
             'smtp_port': self.smtp_port_var.get(),
             'smtp_user': self.smtp_user_var.get(),
-            'smtp_password': ''  # RC2: do not persist SMTP secret
-        }
-        
-        with open(self.config_path, 'w', encoding='utf-8') as configfile:
-            self.config.write(configfile)
+        })
+
+        write_gui_settings(self.config, self.config_path)
         
         messagebox.showinfo(t("msg_title_saved"), t("msg_settings_saved"), parent=self)
         self.destroy()
@@ -301,8 +322,8 @@ class ExportDialog(ttkb.Toplevel):
     def load_available_dates(self):
         try:
             from utils.history_db import HistoryDatabase
-            db = HistoryDatabase(config.OUTPUT_DIR)
-            dates = db.get_available_dates(limit=30)
+            db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
+            dates = db.get_available_dates(limit=30) if db.db_path.is_file() else []
             if dates:
                 dates_count = len(dates)
                 first_date = dates[-1]
@@ -336,7 +357,7 @@ class ExportDialog(ttkb.Toplevel):
         def do_export():
             try:
                 from utils.history_db import HistoryDatabase
-                db = HistoryDatabase(config.OUTPUT_DIR)
+                db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
                 start = datetime.strptime(start_entry.get(), '%Y-%m-%d')
                 end = datetime.strptime(end_entry.get(), '%Y-%m-%d')
                 path = db.export_snapshot_range(start, end)
@@ -366,7 +387,7 @@ class ExportDialog(ttkb.Toplevel):
         def do_compare():
             try:
                 from utils.history_db import HistoryDatabase
-                db = HistoryDatabase(config.OUTPUT_DIR)
+                db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
                 date1 = datetime.strptime(date1_entry.get(), '%Y-%m-%d')
                 date2 = datetime.strptime(date2_entry.get(), '%Y-%m-%d')
                 result = db.compare_two_dates(date1, date2)
@@ -387,7 +408,7 @@ class ExportDialog(ttkb.Toplevel):
     def show_trend(self):
         try:
             from utils.history_db import HistoryDatabase
-            db = HistoryDatabase(config.OUTPUT_DIR)
+            db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
             df = db.get_inventory_trend(days=30)
             if df.empty:
                 messagebox.showinfo("Thông tin", "Chưa có dữ liệu tồn bãi", parent=self)
@@ -405,7 +426,7 @@ class ExportDialog(ttkb.Toplevel):
             return
         try:
             from utils.history_db import HistoryDatabase
-            db = HistoryDatabase(config.OUTPUT_DIR)
+            db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
             path = db.export_container_history(container_id)
             messagebox.showinfo("Thành công", f"Đã xuất lịch sử:\n{path}", parent=self)
             os.startfile(path)

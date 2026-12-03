@@ -12,7 +12,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime as dt
 
-from utils.streamlit_shared import setup_page, get_results, show_data_info
+from utils.streamlit_shared import setup_page, get_results
 import config
 from config import Col, DEFAULT_TEU_FACTOR
 from utils.display_helpers import (
@@ -23,13 +23,11 @@ from utils.display_helpers import (
 t = setup_page("Tổng quan — Báo cáo tồn bãi")
 st.title(t("app_title"))
 
-results = get_results()
+results = get_results(t=t)
 
 if results is None:
     st.error(t("no_data_error"))
     st.stop()
-
-show_data_info(results, t)
 
 summary_df = results.get("summary_df")
 main_results = results.get("main_results", {})

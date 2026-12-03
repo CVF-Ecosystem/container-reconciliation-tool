@@ -18,8 +18,8 @@ def prepare_df_for_display(df: pd.DataFrame) -> pd.DataFrame:
     
     df_display = df.copy()
     for col in df_display.columns:
-        if df_display[col].dtype == 'object':
-            df_display[col] = df_display[col].astype(str).replace('nan', '').replace('NaT', '')
+        if pd.api.types.is_object_dtype(df_display[col]) or isinstance(df_display[col].dtype, pd.StringDtype):
+            df_display[col] = df_display[col].astype('string').fillna('').replace({'nan': '', 'NaT': ''})
     return df_display
 
 

@@ -10,7 +10,7 @@ Page 2: Tổng quan theo Hãng tàu (Operator)
 import streamlit as st
 import pandas as pd
 
-from utils.streamlit_shared import setup_page, get_results, show_data_info
+from utils.streamlit_shared import setup_page, get_results
 import config
 from config import DEFAULT_TEU_FACTOR
 from utils.display_helpers import (
@@ -21,13 +21,11 @@ from utils.display_helpers import (
 t = setup_page("Hãng tàu — Báo cáo tồn bãi")
 st.title(t("app_title"))
 
-results = get_results()
+results = get_results(t=t)
 
 if results is None:
     st.error(t("no_data_error"))
     st.stop()
-
-show_data_info(results, t)
 
 main_results = results.get("main_results", {})
 operator_summary = results.get("operator_analysis_result", {}).get("summary")

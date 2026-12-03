@@ -8,32 +8,64 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager, closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+from utils.rc_excel import report_io_path
 
 POINTER = 'rc2_current.json'
 STATES = '.rc2_state'
 LOCK = '.rc2_publish.lock'
 
 
-def current_state(output_dir):
+@dataclass(frozen=True)
+class PublishedRun:
+    run_id: str
+    state_dir: Path
+    report_folder: Path
+    manifest: dict
+    published_at: str | None
+
+
+def _require_inside(root, *paths):
+    resolved_root = report_io_path(root).resolve()
+    for path in paths:
+        resolved = report_io_path(path).resolve()
+        if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+            raise RuntimeError('Publication points outside output root')
+
+
+def _validated_run(output_dir, info):
     root = Path(output_dir)
-    pointer = root / POINTER
-    if not pointer.exists():
-        return root
-    info = json.loads(pointer.read_text(encoding='utf-8'))
     run_id = info['run_id']
-    if not re.fullmatch(r'[a-f0-9]{32}', run_id):
+    if not isinstance(run_id, str) or not re.fullmatch(r'[a-f0-9]{32}', run_id):
         raise RuntimeError('Invalid publication pointer')
     state = root / STATES / run_id
-    manifest = Path(info['report_folder']) / 'run_manifest.json'
-    report_root = Path(info['report_folder']).resolve()
-    if not report_root.is_relative_to(root.resolve()):
-        raise RuntimeError('Publication points outside output root')
-    data = json.loads(manifest.read_text(encoding='utf-8'))
-    if data.get('status') != 'SUCCESS' or data.get('run_id') != run_id or not state.is_dir():
+    folder = Path(info['report_folder'])
+    _require_inside(root, folder, state, folder / 'run_manifest.json')
+    data = json.loads(report_io_path(folder / 'run_manifest.json').read_text(encoding='utf-8'))
+    if data.get('status') != 'SUCCESS' or data.get('run_id') != run_id or not report_io_path(state).is_dir():
         raise RuntimeError('Published state incomplete; restore previous pointer from backup')
-    return state
+    return PublishedRun(run_id, state, folder, data, info.get('published_at'))
+
+
+def current_publication(output_dir):
+    """Read the pointer once so callers can pin identity, metadata and data to one run."""
+    pointer_path = Path(output_dir) / POINTER
+    _require_inside(output_dir, pointer_path)
+    pointer = report_io_path(pointer_path)
+    try:
+        contents = pointer.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    return _validated_run(output_dir, json.loads(contents))
+
+
+def current_state(output_dir):
+    generation = current_publication(output_dir)
+    return generation.state_dir if generation else Path(output_dir)
 
 
 @contextmanager
@@ -56,8 +88,9 @@ def prepare_state(root, run_id, db_filename):
         raise ValueError('Invalid run ID')
     prior = current_state(root)
     target = root / STATES / run_id
-    target.mkdir(parents=True, exist_ok=False)
     source = prior / db_filename
+    _require_inside(root, target, target / db_filename, source)
+    target.mkdir(parents=True, exist_ok=False)
     if source.exists():
         with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(target / db_filename)) as new:
             old.backup(new)
@@ -66,15 +99,14 @@ def prepare_state(root, run_id, db_filename):
 
 def publish_state(root, run_id, report_folder):
     root = Path(root)
-    target = root / STATES / run_id
-    manifest = json.loads((Path(report_folder) / 'run_manifest.json').read_text(encoding='utf-8'))
-    if not target.is_dir() or manifest.get('run_id') != run_id or manifest.get('status') != 'SUCCESS':
-        raise RuntimeError('Cannot publish incomplete run')
+    info = {'run_id': run_id, 'report_folder': str(Path(report_folder).resolve()),
+            'published_at': datetime.now(timezone.utc).isoformat()}
+    _validated_run(root, info)
     temp = None
     try:
         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=root, delete=False) as stream:
             temp = Path(stream.name)
-            json.dump({'run_id':run_id, 'report_folder':str(Path(report_folder).resolve())}, stream)
+            json.dump(info, stream)
             stream.flush(); os.fsync(stream.fileno())
         os.replace(temp, root / POINTER)
     finally:

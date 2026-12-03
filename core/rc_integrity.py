@@ -147,6 +147,8 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
             record_source_rows(source_accounting, rows, "rejected", label)
         write_text_excel(sequence['issues'], report_folder / 'rejected_sequence.xlsx')
         raise ValidationError('Chuỗi IN/OUT không hợp lệ; xem rejected_sequence.xlsx. Không tự xóa sự kiện.')
+    if len(sequence["expected"]) != sequence["balance"]:
+        raise ValidationError('Số tồn phát lại không cân bằng với tồn đầu và số dòng IN/OUT.')
     finalize_source_accounting(source_accounting, {**data, "ton_cu": file_dfs["ton_cu"]})
     return data
 

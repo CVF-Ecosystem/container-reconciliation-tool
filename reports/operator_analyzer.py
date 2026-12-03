@@ -1,67 +1,44 @@
-# File: operator_analyzer.py (V5.1.3 - Tách file theo từng hãng)
+"""Inventory views backed by the shared carrier scope."""
+from typing import Any
+
 import pandas as pd
-import logging
-from typing import Dict, Any
-from config import Col, OPERATOR_MAPPING
+
+from config import Col
+from reports.carrier_scope import build_carrier_scope
 
 
-def analyze_by_operator(all_dfs: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
-    """
-    Phân tích và so sánh Tồn Cũ vs Tồn Mới, nhóm theo hãng tàu.
-    Trả về cả bảng tổng hợp và danh sách container chi tiết.
-    """
-    logging.info("--- BẮT ĐẦU PHÂN TÍCH TỒN BÃI CHI TIẾT THEO HÃNG TÀU ---")
+def analyze_by_operator(all_dfs, *, operator_mismatch=None) -> dict[str, Any]:
+    scope = build_carrier_scope(
+        all_dfs, operator_mismatch=operator_mismatch
+    )
+    opening, closing, leaving, arriving = [], [], [], []
+    for carrier in scope.carriers.values():
+        opening.append(carrier.opening)
+        closing.append(carrier.closing)
+        removed, added = carrier.stock_changes()
+        leaving.append(removed)
+        arriving.append(added)
 
-    df_ton_cu = all_dfs.get('ton_cu', pd.DataFrame())
-    df_ton_moi = all_dfs.get('ton_moi', pd.DataFrame())
+    def details(frames):
+        populated = [frame for frame in frames if not frame.empty]
+        return pd.concat(populated, ignore_index=True) if populated else pd.DataFrame(columns=[Col.CONTAINER, 'Lines'])
 
-    empty_result = {
-        "summary": pd.DataFrame(),
-        "details_ton_cu": pd.DataFrame(),
-        "details_ton_moi": pd.DataFrame(),
-        "details_roi_bai": pd.DataFrame(),
-        "details_moi_vao": pd.DataFrame(),
-    }
+    opening_details = details(opening)
+    closing_details = details(closing)
+    opening_summary = details([opening_details, scope.held_opening.assign(Lines='Chờ xác minh')])
+    closing_summary = details([closing_details, scope.held_closing.assign(Lines='Chờ xác minh')])
+    summary = pd.DataFrame({
+        'Tồn Cũ': opening_summary.groupby('Lines')[Col.CONTAINER].nunique(),
+        'Tồn Mới': closing_summary.groupby('Lines')[Col.CONTAINER].nunique(),
+    }).fillna(0).astype(int)
+    summary['Biến Động'] = summary['Tồn Mới'] - summary['Tồn Cũ']
+    summary = summary.sort_values(by='Tồn Cũ', ascending=False)
 
-    if df_ton_cu.empty or df_ton_moi.empty:
-        logging.warning("[Operator Analyzer] Thiếu file Tồn Cũ hoặc Tồn Mới. Bỏ qua phân tích.")
-        return empty_result
-
-    reverse_mapping = {str(code).strip().upper(): name for name, codes in OPERATOR_MAPPING.items() for code in codes}
-    
-    if Col.OPERATOR not in df_ton_cu.columns or Col.OPERATOR not in df_ton_moi.columns:
-        logging.warning(f"[Operator Analyzer] Thiếu cột '{Col.OPERATOR}'. Bỏ qua phân tích.")
-        return empty_result
-    
-    # Gán Lines cho cả tồn cũ và tồn mới
-    df_ton_cu = df_ton_cu.copy()
-    df_ton_moi = df_ton_moi.copy()
-    df_ton_cu['Lines'] = df_ton_cu[Col.OPERATOR].apply(lambda x: reverse_mapping.get(str(x).strip().upper(), 'Hang_Khac'))
-    df_ton_moi['Lines'] = df_ton_moi[Col.OPERATOR].apply(lambda x: reverse_mapping.get(str(x).strip().upper(), 'Hang_Khac'))
-
-    # Tổng hợp theo Lines
-    count_cu = df_ton_cu.groupby('Lines')[Col.CONTAINER].nunique()
-    count_moi = df_ton_moi.groupby('Lines')[Col.CONTAINER].nunique()
-    summary_df = pd.DataFrame({'Tồn Cũ': count_cu, 'Tồn Mới': count_moi}).fillna(0).astype(int)
-    summary_df['Biến Động'] = summary_df['Tồn Mới'] - summary_df['Tồn Cũ']
-    summary_df.sort_values(by='Tồn Cũ', ascending=False, inplace=True)
-
-    # Tính biến động
-    set_cu = set(df_ton_cu[Col.CONTAINER])
-    set_moi = set(df_ton_moi[Col.CONTAINER])
-
-    cont_roi_bai = list(set_cu.difference(set_moi))
-    details_roi_bai = df_ton_cu[df_ton_cu[Col.CONTAINER].isin(cont_roi_bai)].copy()
-
-    cont_moi_vao = list(set_moi.difference(set_cu))
-    details_moi_vao = df_ton_moi[df_ton_moi[Col.CONTAINER].isin(cont_moi_vao)].copy()
-    
-    logging.info("--- KẾT THÚC PHÂN TÍCH TỒN BÃI CHI TIẾT THEO HÃNG TÀU ---")
-    
     return {
-        "summary": summary_df,
-        "details_ton_cu": df_ton_cu,      # V5.1.3: Trả về toàn bộ tồn cũ với Lines
-        "details_ton_moi": df_ton_moi,    # V5.1.3: Trả về toàn bộ tồn mới với Lines
-        "details_roi_bai": details_roi_bai,
-        "details_moi_vao": details_moi_vao,
+        'summary': summary,
+        'details_ton_cu': opening_details,
+        'details_ton_moi': closing_details,
+        'details_roi_bai': details(leaving),
+        'details_moi_vao': details(arriving),
+        'carrier_scope': scope,
     }

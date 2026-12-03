@@ -27,6 +27,7 @@ except ImportError:
 
 try:
     import config
+    from core.rc_publish import current_publication
     from core_logic import run_full_reconciliation_process
     from core.batch_processor import BatchProcessor, get_available_dates, group_files_by_date
     from utils.gui_translator import gui_translator, t, register_language_callback
@@ -361,27 +362,22 @@ F1             Show this help
                 logging.error(f"Error opening folder: {e}")
     
     def open_output_folder(self):
-        """Mở folder chứa báo cáo mới nhất"""
+        """Mở thư mục của kết quả đang được dùng."""
         try:
             output_dir = config.OUTPUT_DIR
             
-            # Find the latest report folder by modification time (not name)
-            report_folders = [f for f in output_dir.iterdir() if f.is_dir() and f.name.startswith("Report_")]
-            
-            if report_folders:
-                # V5.6: Sort by modification time to get truly latest folder
-                latest_folder = sorted(report_folders, key=lambda x: x.stat().st_mtime, reverse=True)[0]
-                os.startfile(str(latest_folder))
-                logging.info(f"Đã mở folder: {latest_folder}")
+            publication = current_publication(output_dir)
+            if publication is not None:
+                os.startfile(str(publication.report_folder))
+                logging.info("Đã mở báo cáo công bố %s", publication.run_id)
+            elif output_dir.exists():
+                os.startfile(str(output_dir))
+                logging.info("Đã mở thư mục kết quả cũ chưa có mã lần chạy đã công bố")
             else:
-                if output_dir.exists():
-                    os.startfile(str(output_dir))
-                    logging.info("Đã mở folder Output (chưa có báo cáo)")
-                else:
-                    messagebox.showwarning(
-                        "Không tìm thấy báo cáo",
-                        "Chưa có báo cáo nào được tạo.\nVui lòng chạy đối soát trước."
-                    )
+                messagebox.showwarning(
+                    "Không tìm thấy báo cáo",
+                    "Chưa có báo cáo nào được tạo.\nVui lòng chạy đối soát trước.",
+                )
         except Exception as e:
             logging.error(f"Lỗi mở folder: {e}")
             messagebox.showerror("Lỗi", f"Không thể mở folder:\n{e}")

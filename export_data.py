@@ -10,6 +10,7 @@ Sử dụng:
     python export_data.py trend --days 30
 """
 import argparse
+import logging
 import sys
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -18,6 +19,7 @@ from datetime import datetime, timedelta
 sys.path.insert(0, str(Path(__file__).parent))
 
 from utils.history_db import HistoryDatabase
+from utils.rc_excel import write_text_excel
 
 
 def parse_date(date_str: str) -> datetime:
@@ -54,9 +56,9 @@ def compare_dates(db: HistoryDatabase, args):
         import pandas as pd
         output_path = Path('data_output') / f"compare_{args.date1}_vs_{args.date2}.xlsx"
         with pd.ExcelWriter(output_path, engine='openpyxl') as writer:
-            result['moi_vao'].to_excel(writer, sheet_name='Mới vào', index=False)
-            result['da_roi'].to_excel(writer, sheet_name='Đã rời', index=False)
-            result['van_ton'].to_excel(writer, sheet_name='Vẫn tồn', index=False)
+            write_text_excel(result['moi_vao'], writer, sheet_name='Mới vào')
+            write_text_excel(result['da_roi'], writer, sheet_name='Đã rời')
+            write_text_excel(result['van_ton'], writer, sheet_name='Vẫn tồn')
         print(f"  Đã xuất chi tiết: {output_path}")
 
 
@@ -80,7 +82,7 @@ def show_trend(db: HistoryDatabase, args):
     
     if args.export:
         output_path = Path('data_output') / f"trend_{args.days}_days.xlsx"
-        df.to_excel(output_path, index=False, engine='openpyxl')
+        write_text_excel(df, output_path)
         print(f"\n  Đã xuất: {output_path}")
 
 

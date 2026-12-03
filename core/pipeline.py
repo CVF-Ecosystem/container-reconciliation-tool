@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List
 import pandas as pd
 
+from utils.rc_excel import report_io_path
 from utils.exceptions import (
     DataLoadError, ValidationError, ReconciliationError, ReportGenerationError
 )
@@ -124,7 +125,7 @@ class SetupStep(PipelineStep):
         stamp = ctx.run_time.strftime("N%d.%m.%Y")
         slot = f"_{ctx.time_slot}" if ctx.time_slot else ""
         ctx.report_folder = ctx.output_dir / f"Report_{stamp}{slot}_{datetime.now():%Hh%M%S}_{ctx.run_id[:12]}"
-        ctx.report_folder.mkdir(parents=True, exist_ok=False)
+        report_io_path(ctx.report_folder).mkdir(parents=True, exist_ok=False)
         write_manifest(ctx, "RUNNING")
         return ctx
 
@@ -220,7 +221,7 @@ class LoadDataStep(PipelineStep):
         ctx.notify("Đang tải và làm sạch dữ liệu...", progress=10)
         # Sequential path until safe parallel split/validation parity is proven.
         ctx.file_dfs = load_all_data(
-            ctx.files_to_process, ctx.input_dir, ctx.report_folder,
+            ctx.files_to_process, ctx.input_dir, report_io_path(ctx.report_folder),
             source_accounting=ctx.source_accounting,
         )
         if source_manifest(ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting) != ctx.input_manifest:
@@ -252,7 +253,7 @@ class ValidateDataStep(PipelineStep):
         from core.rc_integrity import validate_and_scope, stock_attribute_issues
         ctx.notify("Đang kiểm tra chất lượng dữ liệu...", progress=30)
         ctx.file_dfs = validate_and_scope(
-            ctx.file_dfs, ctx.report_folder, ctx.period_start, ctx.period_end or ctx.run_time,
+            ctx.file_dfs, report_io_path(ctx.report_folder), ctx.period_start, ctx.period_end or ctx.run_time,
             source_accounting=ctx.source_accounting,
         )
         if not validate_dataframes_structure(ctx.file_dfs, REQUIRED_COLUMNS_PER_FILE):
@@ -284,7 +285,10 @@ class ReconcileStep(PipelineStep):
         ctx.notify("Đang chạy đối soát chính (Rule Engine)...", progress=40)
         
         from core.reconciliation_engine import perform_reconciliation
-        ctx.main_results = perform_reconciliation(ctx.file_dfs, ctx.report_folder, ctx.run_time)
+        ctx.main_results = perform_reconciliation(
+            ctx.file_dfs, report_io_path(ctx.report_folder), ctx.run_time,
+            period_scoped=ctx.period_start is not None and ctx.period_end is not None,
+        )
         
         if not ctx.main_results:
             raise ReconciliationError(
@@ -330,9 +334,17 @@ class AnalyzeStep(PipelineStep):
         from core.inventory_checker import compare_inventories
         from reports.operator_analyzer import analyze_by_operator
         from core.duplicate_checker import run_all_duplicate_checks
+        from config import Col
         
         ctx.inventory_change_results = compare_inventories(ctx.file_dfs)
-        ctx.operator_analysis_result = analyze_by_operator(ctx.file_dfs)
+        ctx.operator_analysis_result = analyze_by_operator(
+            ctx.file_dfs,
+            operator_mismatch=ctx.main_results.get('operator_mismatch'),
+        )
+        carrier_exceptions = ctx.operator_analysis_result['carrier_scope'].exceptions
+        if not carrier_exceptions.empty:
+            held = carrier_exceptions[Col.CONTAINER].nunique()
+            ctx.quality_warnings.append(f'{held} container giữ lại để xác minh hãng hoặc nguồn giao dịch.')
         
         ctx.notify("Đang chạy kiểm tra lỗi nâng cao...", progress=75)
         ctx.v51_check_results = run_all_duplicate_checks(ctx.file_dfs)
@@ -363,7 +375,9 @@ class SummarizeStep(PipelineStep):
         ctx.delta_analysis_result = perform_delta_analysis(
             ctx.current_summary_df.set_index('Hang muc'),
             ctx.output_dir,
-            ctx.report_folder.name
+            ctx.report_folder.name,
+            ctx.period_end or ctx.run_time,
+            ctx.time_slot,
         )
         
         return ctx
@@ -407,8 +421,13 @@ class GenerateReportsStep(PipelineStep):
         from reports.report_generator import create_reports
         from core.rc_manifest import inspect_reports
         ctx.notify("Đang tạo các file báo cáo...", progress=85)
-        create_reports(ctx.final_results)
-        ctx.report_hashes = inspect_reports(ctx.report_folder, ctx.final_results)
+        io_folder = report_io_path(ctx.report_folder)
+        try:
+            ctx.final_results['report_folder'] = io_folder
+            create_reports(ctx.final_results)
+            ctx.report_hashes = inspect_reports(io_folder, ctx.final_results)
+        finally:
+            ctx.final_results['report_folder'] = ctx.report_folder
         if ctx.final_results.get('report_errors'):
             raise ReportGenerationError('Một số báo cáo chưa hoàn tất.', {'errors': ctx.final_results['report_errors']})
         return ctx
@@ -440,7 +459,11 @@ class NotifyAndSaveStep(PipelineStep):
         if not moves.empty:
             history.save_transactions(moves[moves[Col.SOURCE_KEY] != 'ton_cu'], ctx.run_time)
         history.save_run(ctx.final_results)
-        save_results(ctx.final_results, state_dir)
+        saved_results = ctx.final_results.copy()
+        saved_results.pop('carrier_report_expected', None)
+        saved_results['operator_analysis_result'] = ctx.operator_analysis_result.copy()
+        saved_results['operator_analysis_result'].pop('carrier_scope', None)
+        save_results(saved_results, state_dir)
         ctx.notify('Đã chuẩn bị trạng thái mới; email tự động tắt.', progress=95)
         return ctx
 
@@ -490,7 +513,7 @@ class ReconciliationPipeline:
     
     def run(self, ctx: PipelineContext) -> PipelineContext:
         from core.rc_manifest import write_manifest, data_status
-        from core.rc_publish import publication_lock, publish_state
+        from core.rc_publish import current_publication, publication_lock, publish_state
         # One writer for the whole workflow; readers continue using the last published state.
         with publication_lock(ctx.output_dir):
             for step in self.steps:
@@ -512,12 +535,19 @@ class ReconciliationPipeline:
                     write_manifest(ctx, 'SUCCESS')
                     publish_state(ctx.output_dir, ctx.run_id, ctx.report_folder)
             except Exception as exc:
-                try:
-                    write_manifest(ctx, 'PARTIAL', exc)
-                except Exception:
-                    logging.exception('Could not mark failed publication')
-                raise ReportGenerationError('Không công bố được kết quả mới.') from exc
-            ctx.notify('Đã xử lý: ' + data_status(ctx), progress=100)
+                # If the swap completed before an error surfaced, the new manifest is live.
+                generation = current_publication(ctx.output_dir)
+                if generation is None or generation.run_id != ctx.run_id:
+                    try:
+                        write_manifest(ctx, 'PARTIAL', exc)
+                    except Exception:
+                        logging.exception('Could not mark failed publication')
+                    raise ReportGenerationError('Không công bố được kết quả mới.') from exc
+                logging.warning('Kết quả đã công bố trước khi ghi nhận lỗi: %s', exc)
+            try:
+                ctx.notify('Đã xử lý: ' + data_status(ctx), progress=100)
+            except Exception:
+                logging.exception('Không thể thông báo tiến độ sau khi đã ghi kết quả.')
             return ctx
     
     def add_step(self, step: PipelineStep, position: Optional[int] = None):

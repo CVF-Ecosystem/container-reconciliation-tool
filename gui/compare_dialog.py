@@ -16,6 +16,7 @@ except ImportError:
     pass
 
 import config
+from core.rc_publish import current_publication
 from utils.gui_translator import t
 from utils.file_comparator import FileComparator
 
@@ -164,7 +165,7 @@ class CompareFilesDialog(ttkb.Toplevel):
     
     def browse_file1(self):
         """Browse for file 1."""
-        initial_dir = self._get_latest_email_templates_dir()
+        initial_dir = self._get_latest_email_templates_dir() or config.OUTPUT_DIR
         
         file_path = filedialog.askopenfilename(
             title="Chọn file từ Ứng Dụng",
@@ -200,24 +201,18 @@ class CompareFilesDialog(ttkb.Toplevel):
                 "Chưa có thư mục Email Templates.\nVui lòng chạy đối soát trước."
             )
     
-    def _get_latest_email_templates_dir(self) -> Path:
-        """Get latest report's email templates directory."""
+    def _get_latest_email_templates_dir(self) -> Path | None:
+        """Return templates from the published run, when present."""
         try:
-            output_dir = config.OUTPUT_DIR
-            report_folders = sorted(
-                [f for f in output_dir.iterdir() if f.is_dir() and f.name.startswith("Report_")],
-                key=lambda x: x.name,
-                reverse=True
-            )
-            if report_folders:
-                email_dir = report_folders[0] / "7_Email_Templates"
-                if email_dir.exists():
-                    return email_dir
-                return report_folders[0]
-        except:
-            pass
-        return config.OUTPUT_DIR
-    
+            publication = current_publication(config.OUTPUT_DIR)
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            logging.warning("Unable to open published report templates: %s", exc)
+            return None
+        if publication is None:
+            return None
+        template_dir = publication.report_folder / "7_Email_Templates"
+        return template_dir if template_dir.is_dir() else None
+
     def do_compare(self):
         """Execute comparison."""
         file1 = self.file1_path.get().strip()

@@ -5,19 +5,25 @@ BI Dashboard - Streamlit app for business intelligence visualization.
 V5.0 - Phase 5: Analytics
 """
 
+from contextlib import closing
+
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from pathlib import Path
-from datetime import datetime, timedelta
 import sys
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from config import OUTPUT_DIR
+from core.rc_publish import current_publication
 from utils.history_db import HistoryDatabase
+from utils.published_view import (
+    LegacySnapshotSchemaError, check_analytics_history, publication_label, snapshot_period,
+)
+from utils.rc_excel import spreadsheet_csv_bytes
 
 
 st.set_page_config(
@@ -28,17 +34,32 @@ st.set_page_config(
 )
 
 
-@st.cache_resource
-def get_database():
-    """Get database connection."""
-    return HistoryDatabase(OUTPUT_DIR)
+def get_database(state_dir: Path | None = None):
+    """Open a fresh read-only handle for the selected generation."""
+    if state_dir is None:
+        return HistoryDatabase(OUTPUT_DIR, read_only=True)
+    return HistoryDatabase(state_dir, read_only=True, resolve_publication=False)
 
 
 def main():
     st.title("📊 BI Dashboard - Phân Tích Tồn Bãi Container")
     st.markdown("---")
     
-    db = get_database()
+    try:
+        publication = current_publication(OUTPUT_DIR)
+        db = get_database(publication.state_dir if publication else OUTPUT_DIR)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        st.error("Không mở được kết quả đã công bố. Hãy kiểm tra thư mục kết quả.")
+        return
+    if not db.db_path.is_file():
+        st.warning("Chưa có dữ liệu. Hãy chạy đối soát trước.")
+        return
+    try:
+        check_analytics_history(db, publication)
+    except LegacySnapshotSchemaError as exc:
+        st.warning(str(exc))
+        return
+    st.caption(publication_label(publication))
     
     # Sidebar: Controls
     with st.sidebar:
@@ -48,11 +69,10 @@ def main():
         st.markdown("---")
         
         if st.button("🔄 Làm mới dữ liệu"):
-            st.cache_resource.clear()
             st.rerun()
         
         if st.button("📥 Export Power BI Data"):
-            export_powerbi_data(days)
+            export_powerbi_data(days, db=db, publication=publication)
     
     # Main content
     tab1, tab2, tab3, tab4 = st.tabs([
@@ -63,22 +83,28 @@ def main():
     ])
     
     with tab1:
-        show_inventory_trend(db, days)
+        show_inventory_trend(db, days, publication)
     
     with tab2:
-        show_operator_analysis(db)
+        show_operator_analysis(db, publication)
     
     with tab3:
-        show_dwell_time_analysis(db)
+        show_dwell_time_analysis(db, publication)
     
     with tab4:
-        show_inventory_detail(db)
+        show_inventory_detail(db, publication)
 
 
-def show_inventory_trend(db, days: int):
+def show_inventory_trend(db, days: int, publication=None):
     """Hiển thị xu hướng tồn bãi."""
-    st.subheader("📈 Xu Hướng Tồn Bãi Theo Ngày")
-    
+    st.subheader("📈 Xu hướng lịch sử tồn bãi theo ngày")
+    if publication is not None:
+        day, slot = snapshot_period(db, publication)
+        if day is not None:
+            current_count = len(db.get_snapshot_for_date_slot(day, slot))
+            slot_label = f" · {slot}" if slot else ""
+            st.metric(f"Tồn đã công bố ({day:%d/%m/%Y}{slot_label})", f"{current_count:,}")
+
     df = db.get_inventory_trend(days)
     
     if df.empty:
@@ -90,12 +116,12 @@ def show_inventory_trend(db, days: int):
     # Line chart
     fig = px.line(
         df, x='Ngày', y='Số lượng',
-        title=f'Tồn Bãi {days} Ngày Gần Đây',
+        title=f'Bản ghi tồn bãi theo các ca trong {days} ngày gần đây',
         markers=True
     )
     fig.update_layout(
         xaxis_title="Ngày",
-        yaxis_title="Số Container",
+        yaxis_title="Số bản ghi tồn bãi",
         hovermode='x unified'
     )
     st.plotly_chart(fig, use_container_width=True)
@@ -103,41 +129,40 @@ def show_inventory_trend(db, days: int):
     # Stats
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        st.metric("Hiện tại", f"{df['Số lượng'].iloc[-1]:,}" if len(df) > 0 else "N/A")
+        st.metric("Bản ghi ngày gần nhất", f"{df['Số lượng'].iloc[-1]:,}")
     with col2:
         if len(df) > 1:
             change = df['Số lượng'].iloc[-1] - df['Số lượng'].iloc[-2]
-            st.metric("So với hôm qua", f"{change:+,}")
+            st.metric("Chênh lệch hai ngày cuối", f"{change:+,}")
         else:
-            st.metric("So với hôm qua", "N/A")
+            st.metric("Chênh lệch hai ngày cuối", "N/A")
     with col3:
-        st.metric("Trung bình", f"{df['Số lượng'].mean():,.0f}")
+        st.metric("Trung bình bản ghi/ngày", f"{df['Số lượng'].mean():,.0f}")
     with col4:
-        st.metric("Cao nhất", f"{df['Số lượng'].max():,}")
+        st.metric("Nhiều bản ghi nhất/ngày", f"{df['Số lượng'].max():,}")
 
 
-def show_operator_analysis(db):
+def show_operator_analysis(db, publication=None):
     """Phân tích theo hãng khai thác."""
     st.subheader("📊 Phân Tích Theo Hãng Khai Thác")
     
-    dates = db.get_available_dates(limit=1)
-    if not dates:
+    day, slot = snapshot_period(db, publication)
+    if day is None:
         st.warning("Chưa có dữ liệu snapshot.")
         return
     
     # Query operator summary
-    import sqlite3
-    with sqlite3.connect(db.db_path) as conn:
-        query = f"""
+    with closing(db.connect()) as conn:
+        query = """
             SELECT 
                 COALESCE(operator, 'Chưa xác định') as Operator,
                 COUNT(*) as Count
             FROM container_snapshots
-            WHERE snapshot_date = '{dates[0]}'
+            WHERE snapshot_date = ? AND time_slot IS ?
             GROUP BY operator
             ORDER BY Count DESC
         """
-        df = pd.read_sql_query(query, conn)
+        df = pd.read_sql_query(query, conn, params=(day.date().isoformat(), slot))
     
     if df.empty:
         st.warning("Không có dữ liệu.")
@@ -168,30 +193,29 @@ def show_operator_analysis(db):
     st.dataframe(df, use_container_width=True)
 
 
-def show_dwell_time_analysis(db):
+def show_dwell_time_analysis(db, publication=None):
     """Phân tích thời gian lưu bãi."""
     st.subheader("⏱️ Phân Tích Thời Gian Lưu Bãi")
     
-    dates = db.get_available_dates(limit=1)
-    if not dates:
+    day, slot = snapshot_period(db, publication)
+    if day is None:
         st.warning("Chưa có dữ liệu.")
         return
     
-    import sqlite3
-    with sqlite3.connect(db.db_path) as conn:
-        query = f"""
+    with closing(db.connect()) as conn:
+        query = """
             SELECT 
                 container_id,
                 fe as Status,
                 operator as Operator,
                 ngay_nhap_bai as Entry_Date,
-                julianday('{dates[0]}') - julianday(ngay_nhap_bai) as Dwell_Days
+                julianday(snapshot_date) - julianday(ngay_nhap_bai) as Dwell_Days
             FROM container_snapshots
-            WHERE snapshot_date = '{dates[0]}'
+            WHERE snapshot_date = ? AND time_slot IS ?
             AND ngay_nhap_bai IS NOT NULL
             AND ngay_nhap_bai != ''
         """
-        df = pd.read_sql_query(query, conn)
+        df = pd.read_sql_query(query, conn, params=(day.date().isoformat(), slot))
     
     if df.empty:
         st.warning("Không có dữ liệu thời gian lưu bãi.")
@@ -231,23 +255,25 @@ def show_dwell_time_analysis(db):
     st.dataframe(top_long, use_container_width=True)
 
 
-def show_inventory_detail(db):
+def show_inventory_detail(db, publication=None):
     """Chi tiết tồn bãi."""
     st.subheader("📋 Chi Tiết Tồn Bãi Hiện Tại")
     
-    dates = db.get_available_dates(limit=1)
-    if not dates:
+    day, slot = snapshot_period(db, publication)
+    if day is None:
         st.warning("Chưa có dữ liệu.")
         return
     
-    from datetime import datetime as dt
-    df = db.get_snapshot_for_date(dt.strptime(dates[0], '%Y-%m-%d'))
+    df = (db.get_snapshot_for_date_slot(day, slot) if publication
+          else db.get_snapshot_for_date(day))
     
     if df.empty:
         st.warning("Không có dữ liệu.")
         return
     
-    st.info(f"📅 Dữ liệu ngày: **{dates[0]}** | Tổng: **{len(df):,}** container")
+    date_label = day.date().isoformat()
+    slot_label = f" ({slot})" if slot else ""
+    st.info(f"📅 Dữ liệu ngày: **{date_label}{slot_label}** | Tổng: **{len(df):,}** container")
     
     # Filters
     col1, col2 = st.columns(2)
@@ -267,22 +293,22 @@ def show_inventory_detail(db):
     st.dataframe(filtered, use_container_width=True, height=500)
     
     # Download
-    csv = filtered.to_csv(index=False).encode('utf-8')
+    csv = spreadsheet_csv_bytes(filtered)
     st.download_button(
         "📥 Tải xuống CSV",
         csv,
-        f"ton_bai_{dates[0]}.csv",
+        f"ton_bai_{date_label}.csv",
         "text/csv"
     )
 
 
-def export_powerbi_data(days: int):
+def export_powerbi_data(days: int, *, db=None, publication=None):
     """Export Power BI data."""
     try:
         from utils.powerbi_export import export_for_powerbi
         
         with st.spinner("Đang tạo file Power BI..."):
-            output_file = export_for_powerbi(OUTPUT_DIR, days)
+            output_file = export_for_powerbi(OUTPUT_DIR, days, db=db, publication=publication)
         
         if output_file and output_file.exists():
             st.success(f"✅ Đã tạo: {output_file.name}")
