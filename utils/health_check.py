@@ -7,6 +7,7 @@ V5.0 - Phase 1: Stability
 
 import os
 import logging
+import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 from dataclasses import dataclass
@@ -118,7 +119,9 @@ def check_database_connection(db_path: Path) -> HealthCheckResult:
 
 def check_required_modules() -> HealthCheckResult:
     """Kiểm tra các module Python cần thiết."""
-    required = ['pandas', 'openpyxl', 'ttkbootstrap', 'streamlit']
+    required = ['pandas', 'openpyxl', 'ttkbootstrap']
+    if not getattr(sys, 'frozen', False):
+        required.append('streamlit')
     missing = []
     
     for module in required:

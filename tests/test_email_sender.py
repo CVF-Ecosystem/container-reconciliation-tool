@@ -161,6 +161,16 @@ class TestOperatorEmailSender:
         sender = OperatorEmailSender(sender_email='sender@example.com', sender_password='synthetic')
         result = sender.send_to_operator(operator, date_str, ton_bai_file=path)
 
+        assert not result['success'] and 'B14' in result['message']
+        mock_smtp.assert_not_called()
+        from openpyxl import load_workbook
+        from openpyxl.packaging.custom import StringProperty
+        book = load_workbook(path)
+        for key, value in {'Carrier': operator, 'StockBasis': 'B14_APPROVED', 'ApprovalDigest': 'a' * 64}.items():
+            book.custom_doc_props.append(StringProperty(name=key, value=value))
+        book.save(path)
+        book.close()
+        result = sender.send_to_operator(operator, date_str, ton_bai_file=path)
         assert result['success']
         mock_smtp.assert_called_once()
         smtp = mock_smtp.return_value
@@ -220,8 +230,8 @@ class TestParallelExport:
                 parallel=True  # Test parallel
             )
             
-            assert set(results) == {'VIMC Lines', 'Vinafco'}
-            for carrier, expected in [('VIMC Lines', ['CONT001']), ('Vinafco', ['CONT002'])]:
+            assert set(results) == {'VIMC Lines'}
+            for carrier, expected in [('VIMC Lines', ['CONT001'])]:
                 path = results[carrier]['ton_bai']
                 assert path.name == f'TON BAI - {carrier} - N12.1.2026.xlsx'
                 with pd.ExcelFile(path) as workbook:

@@ -33,8 +33,10 @@ SHIFT_SLOTS = {"morning": "8H", "afternoon": "15H", "full": None}
 SHIFT_SUFFIXES = {"morning": "Ca_Sang", "afternoon": "Ca_Chieu", "full": "Ca_Ngay"}
 
 
-def _published_carrier_sheets(output_dir, profile, period, slot):
+def _published_carrier_package(output_dir, profile, period, slot):
     """Read the exact checked workbook for the current published period."""
+    if not profile.external_recipient:
+        raise ValueError("Hãng chỉ theo dõi nội bộ.")
     publication = current_publication(output_dir)
     if publication is None:
         raise ValueError("Chưa có kết quả công bố. Hãy chạy đối soát cho kỳ đã chọn.")
@@ -43,17 +45,47 @@ def _published_carrier_sheets(output_dir, profile, period, slot):
     published_period = tuple(
         datetime.fromisoformat(manifest[key]) for key in ("period_start", "period_end")
     )
-    if manifest.get("time_slot") != slot or published_period != period:
+    assess = manifest.get("carrier_reports")
+    if assess is None:
+        raise ValueError("Kỳ chưa có xác nhận tồn B14. Hãy đối soát kỳ VTOS trước khi xuất báo cáo hãng.")
+    correct_period = published_period[1] == period[1] if assess is not None else published_period == period
+    if manifest.get("time_slot") != slot or not correct_period:
         raise ValueError("Kết quả hiện tại không thuộc ngày và ca đã chọn. Hãy chạy đối soát cho kỳ đó.")
+    window = period
+    if assess is not None:
+        report = assess.get(profile.name, {})
+        if report.get("status") == "COMPLETE" and (report.get("stock_basis") != "B14_APPROVED" or not report.get("approval_digest")):
+            raise ValueError("Cần chạy lại đối soát và chốt tồn theo B14.")
+        if report.get("status") != "COMPLETE":
+            reasons = {
+                "MANUAL_STOCK_PENDING": "Tồn cuối kỳ đang chờ xử lý các dòng B14",
+                "CARRIER_SCHEDULE_UNVERIFIED": "Chưa xác nhận lịch báo cáo hãng",
+                "CARRIER_SCHEDULE_INVALID": "Cấu hình giờ của hãng không hợp lệ",
+                "INCOMPLETE_GATE_COVERAGE": "Danh sách GATE chưa đủ khoảng giờ",
+                "GATE_COVERAGE_UNCONFIRMED": "Chưa khai báo khoảng giờ đã xuất GATE",
+                "UNRESOLVED_REPORT_BOUNDARY": "Chưa xác nhận cách tính lượt đúng giờ chốt",
+                "INVALID_GATE_TIME": "Có lượt GATE thiếu giờ hoặc giờ không hợp lệ",
+                "MATCHING_STOCK_MISSING": "Thiếu tồn đúng giờ chốt",
+                "UNRESOLVED_CARRIER_ROWS": "Còn dòng chưa xác định được hãng",
+                "AMBIGUOUS_GATE_COVERAGE": "Khoảng xuất GATE bị chồng nhau",
+            }
+            description = "; ".join(reasons.get(reason, reason) for reason in report.get("reasons", ()))
+            missing = ", ".join(" → ".join(pair) for pair in report.get("missing_intervals", ()))
+            raise ValueError(f"Báo cáo hãng chưa sẵn sàng. {description}. {missing}".strip())
+        window = tuple(datetime.fromisoformat(value) for value in report["window"])
 
     relative = f"6_Ton_Theo_Hang/{profile.stock_filename}"
     expected_hash = manifest.get("reports", {}).get(relative)
     if not expected_hash:
-        return {}
+        return {}, window
     contents = (report_dir / relative).read_bytes()
     if hashlib.sha256(contents).hexdigest() != expected_hash:
         raise ValueError("Tệp theo hãng đã thay đổi sau khi đối soát. Hãy tạo lại báo cáo.")
-    return pd.read_excel(BytesIO(contents), sheet_name=None, dtype=object, keep_default_na=False)
+    return pd.read_excel(BytesIO(contents), sheet_name=None, dtype=object, keep_default_na=False), window
+
+
+def _published_carrier_sheets(output_dir, profile, period, slot):
+    return _published_carrier_package(output_dir, profile, period, slot)[0]
 
 
 class HangTauExportDialog(ttkb.Toplevel):
@@ -80,8 +112,8 @@ class HangTauExportDialog(ttkb.Toplevel):
         hang_frame.pack(fill="x", pady=(0, 10))
         
         self.carriers = CarrierRegistry()
-        self.hang_var = tk.StringVar(value=next(iter(self.carriers.profiles), ""))
-        for name in self.carriers.profiles:
+        self.hang_var = tk.StringVar(value=next(iter(self.carriers.recipients), ""))
+        for name in self.carriers.recipients:
             ttkb.Radiobutton(
                 hang_frame, text=name, variable=self.hang_var, value=name,
                 bootstyle="info-toolbutton"
@@ -235,7 +267,7 @@ class HangTauExportDialog(ttkb.Toplevel):
                     bootstyle=INFO).pack(pady=10)
     
     def on_hang_change(self, *args):
-        profile = self.carriers.profiles.get(self.hang_var.get())
+        profile = self.carriers.recipients.get(self.hang_var.get())
         split = profile is not None and profile.time_policy().get("mode") == "split"
         for shift in ("morning", "afternoon"):
             self.shift_buttons[shift].configure(state="normal" if split else "disabled")
@@ -253,23 +285,21 @@ class HangTauExportDialog(ttkb.Toplevel):
             messagebox.showerror(t("msg_title_error"), t("gui_export_invalid_date"), parent=self)
             return
 
-        profile = self.carriers.profiles.get(name)
+        profile = self.carriers.recipients.get(name)
         if profile is None:
             messagebox.showerror(t("msg_title_error"), "Hãy chọn một hãng đã được đăng ký.", parent=self)
             return
         slot = SHIFT_SLOTS[ca]
         period = period_for_slot(target_date, slot)
-        start, end = period
-        time_range = f"{start:%d/%m %H:%M} - {end:%d/%m %H:%M}"
-        confirmation = t("gui_hang_tau_confirm").format(name, ca, date_str, time_range)
-        if not messagebox.askyesno(t("msg_title_confirm"), confirmation, parent=self):
-            return
-
         try:
             output_dir = config.OUTPUT_DIR
-            sheets = _published_carrier_sheets(output_dir, profile, period, slot)
+            sheets, (start, end) = _published_carrier_package(output_dir, profile, period, slot)
+            time_range = f"{start:%d/%m %H:%M} - {end:%d/%m %H:%M}"
             if not sheets:
                 messagebox.showwarning(t("msg_title_warning"), "Kỳ đã chọn không có dữ liệu đủ điều kiện xuất cho hãng này.", parent=self)
+                return
+            confirmation = t("gui_hang_tau_confirm").format(name, ca, date_str, time_range)
+            if not messagebox.askyesno(t("msg_title_confirm"), confirmation, parent=self):
                 return
 
             opening = sheets.get("Ton_Cu", pd.DataFrame())
@@ -280,7 +310,7 @@ class HangTauExportDialog(ttkb.Toplevel):
             suffix = SHIFT_SUFFIXES[ca]
             summary = pd.DataFrame({
                 "Hạng mục": [
-                    f"📊 Tồn Cũ ({name})",
+                    f"📊 Tồn Cũ ({name})" if "Ton_Cu" in sheets else "Tồn đầu của khung báo cáo chưa đối chiếu",
                     f"📊 Tồn Mới ({name})",
                     f"📥 VÀO trong ca ({suffix})",
                     f"📤 RA trong ca ({suffix})",
@@ -289,7 +319,8 @@ class HangTauExportDialog(ttkb.Toplevel):
                     f"📅 Ngày: {date_str}",
                     f"🏢 Hãng: {name} ({', '.join(profile.aliases)})",
                 ],
-                "Số lượng": [len(opening), len(closing), len(arrivals), len(departures), "", "", "", ""],
+                "Số lượng": [len(opening) if "Ton_Cu" in sheets else "", len(closing),
+                             len(arrivals), len(departures), "", "", "", ""],
             })
 
             export_folder = output_dir / "Export_Theo_Hang"

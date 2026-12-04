@@ -13,23 +13,49 @@ Cách sử dụng:
 import pandas as pd
 import json
 import logging
-from pathlib import Path
+import config
 from datetime import datetime, time, timedelta
 from typing import Dict, Any, Optional, Tuple
 
 # Load config
 def load_time_config() -> Dict[str, Any]:
     """Load HANG_TAU_TIME_CONFIG từ config_mappings.json"""
-    config_path = Path(__file__).parent.parent / "config_mappings.json"
+    config_path = config.MAPPING_CONFIG_FILE
     try:
         with open(config_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
             return data.get("HANG_TAU_TIME_CONFIG", {})
+    except FileNotFoundError:
+        return {}
     except Exception as e:
         logging.error(f"Không thể load time config: {e}")
         return {}
 
 HANG_TAU_TIME_CONFIG = load_time_config()
+
+
+def resolve_carrier_report_window(carrier: str, target_date: datetime, shift: str):
+    """Return the confirmed recipient window, or None for an unconfirmed carrier.
+
+    This computes endpoints only: callers must resolve ownership, source coverage,
+    and the still-unconfirmed inclusion of events exactly on either endpoint.
+    Explicit custom carrier policies are handled by the caller.
+    """
+    token = str(carrier).strip().casefold()
+    if token in {"vimc lines", "vimc", "vmc", "svm", "vlc"}:
+        morning_hour = 15
+    elif token in {"vosco", "voc", "svc"}:
+        morning_hour = 8
+    else:
+        return None
+    if shift not in {"morning", "afternoon"}:
+        raise ValueError(f"Unsupported recipient report shift: {shift!r}")
+    day = target_date.date() if isinstance(target_date, datetime) else target_date
+    if shift == "afternoon":
+        return datetime.combine(day, time(8)), datetime.combine(day, time(15))
+    preceding_days = 3 if day.weekday() == 0 else 1
+    return (datetime.combine(day - timedelta(days=preceding_days), time(morning_hour)),
+            datetime.combine(day, time(8)))
 
 
 def get_operator_time_config(operator_code: str) -> Dict[str, Any]:

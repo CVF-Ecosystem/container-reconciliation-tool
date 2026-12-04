@@ -16,6 +16,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from core.vtos_period import VTOSPeriod
 from typing import Optional, Callable, Dict, Any, List
 import pandas as pd
 
@@ -69,6 +70,28 @@ class PipelineContext:
     v51_check_results: Dict[str, Any] = field(default_factory=dict)
     current_summary_df: Optional[pd.DataFrame] = None
     final_results: Dict[str, Any] = field(default_factory=dict)
+    stock_files: Dict[str, str] = field(default_factory=dict)
+    stock_sheets: Dict[str, str] = field(default_factory=dict)
+    vtos_period: Optional[VTOSPeriod] = None
+    vtos_evidence: Dict[str, Any] = field(default_factory=dict)
+    prior_replay: Optional[pd.DataFrame] = None
+    prior_gate_events: set = field(default_factory=set)
+    early_gate_rows: List[pd.DataFrame] = field(default_factory=list)
+    vtos_gate_window: Optional[tuple[datetime, datetime]] = None
+    carrier_gate_coverage: Optional[tuple[datetime, datetime, str]] = None
+    vtos_gate_source: Optional[str] = None
+    vtos_gate_roles: tuple[str, ...] = ()
+    manual_decisions_path: Optional[Path] = None
+    period_exceptions: List[pd.DataFrame] = field(default_factory=list)
+    sequence_exceptions: List[pd.DataFrame] = field(default_factory=list)
+
+    @property
+    def manual_list_replay(self):
+        return self.vtos_gate_roles == ("gate_in", "gate_out")
+
+    @property
+    def manual_approval_pending(self):
+        return self.vtos_period is not None and not self.main_results.get("manual_stock_approved", False)
     
     def notify(self, message: str, progress: Optional[int] = None):
         """Send status update and optional progress."""
@@ -121,6 +144,18 @@ class SetupStep(PipelineStep):
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
         from core.rc_manifest import write_manifest
+        if ctx.vtos_period is not None:
+            expected = (ctx.vtos_period.opening, ctx.vtos_period.closing, ctx.vtos_period.closing, ctx.vtos_period.slot)
+            if (ctx.period_start, ctx.period_end, ctx.run_time, ctx.time_slot) != expected:
+                raise ValidationError("Mốc tồn VTOS không khớp với kỳ đang chạy.")
+            ctx.vtos_evidence = ctx.vtos_period.evidence()
+            ctx.vtos_evidence["manual_workflow"] = True
+            from reports.carrier_scope import declared_gate_coverage
+            ctx.carrier_gate_coverage = declared_gate_coverage(ctx.input_dir, ctx.vtos_period, ctx.vtos_gate_window)
+            start, end, declaration = ctx.carrier_gate_coverage
+            ctx.vtos_evidence["carrier_gate_export"] = {
+                "window": [start.isoformat(), end.isoformat()], "declaration": declaration,
+            }
         ctx.notify("Bắt đầu quy trình đối soát...", progress=0)
         stamp = ctx.run_time.strftime("N%d.%m.%Y")
         slot = f"_{ctx.time_slot}" if ctx.time_slot else ""
@@ -138,13 +173,25 @@ class FindFilesStep(PipelineStep):
         return "FindFiles"
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
+        from config import STOCK_SOURCE_ROLES
+        from core.batch_processor import is_checked_stock_reference
         from core_logic import find_input_files_from_dir
         from core.rc_manifest import source_manifest
         ctx.notify("Đang tìm kiếm file đầu vào...", progress=5)
+        if ctx.selected_files is not None and ctx.stock_files:
+            raise ValidationError("Chọn file tồn qua một cơ chế duy nhất.")
         ctx.files_to_process = (
             dict(ctx.selected_files) if ctx.selected_files is not None
-            else find_input_files_from_dir(ctx.input_dir, require_current_stock=False)
+            else find_input_files_from_dir(ctx.input_dir, require_current_stock=False, stock_files=ctx.stock_files)
         )
+        if ctx.vtos_period is not None:
+            from reports.carrier_scope import select_gate_sources
+            ctx.vtos_gate_roles = select_gate_sources(ctx.files_to_process, ctx.input_dir, ctx.vtos_gate_source)
+            ignored_gate = {"gate_combined", "gate_in", "gate_out"} - set(ctx.vtos_gate_roles)
+            ctx.vtos_evidence["gate_source_roles"] = list(ctx.vtos_gate_roles)
+            ctx.vtos_evidence["ignored_gate_sources"] = {
+                role: ctx.files_to_process.pop(role) for role in sorted(ignored_gate) if role in ctx.files_to_process
+            }
         from data.data_loader import initialize_source_accounting
         initialize_source_accounting(ctx.source_accounting, ctx.files_to_process)
         if 'ton_moi' not in ctx.files_to_process:
@@ -157,8 +204,23 @@ class FindFilesStep(PipelineStep):
             conflicts = {k: ctx.files_to_process[k] for k in ('duplicate_warnings', 'conflict_warnings')
                          if ctx.files_to_process.get(k)}
             raise ValidationError("Có nguồn trùng/xung đột; phải chọn lại file trước khi chạy.", conflicts)
+        for role, value in ctx.files_to_process.items():
+            if role in ('duplicate_warnings', 'conflict_warnings'):
+                continue
+            for name in value if isinstance(value, list) else [value]:
+                path = ctx.input_dir / name
+                if is_checked_stock_reference(path.name) or is_checked_stock_reference(path.resolve().name):
+                    ctx.source_accounting[role].update(status="error", error="CHECKED_STOCK_REFERENCE")
+                    raise ValidationError(f"Giữ riêng bản tồn đã kiểm tra: {name}.")
+        invalid_sheet_roles = ctx.stock_sheets.keys() - (ctx.files_to_process.keys() & set(STOCK_SOURCE_ROLES))
+        if invalid_sheet_roles:
+            raise ValidationError(f"Không có file tồn tương ứng: {', '.join(sorted(invalid_sheet_roles))}.")
+        if ctx.vtos_period is not None:
+            if "ton_cu" not in ctx.files_to_process:
+                raise ValidationError("Kỳ VTOS cần tệp tồn đầu độc lập tại mốc đã khai báo.")
         ctx.input_manifest = source_manifest(
-            ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting,
+            ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting, gate_window=ctx.vtos_gate_window,
+            manual_decisions=ctx.manual_decisions_path,
         )
         return ctx
 
@@ -177,6 +239,14 @@ class HandleMissingTonCuStep(PipelineStep):
         has_excel = 'ton_cu' in ctx.files_to_process
         if has_excel:
             ctx.baseline_origin = 'excel'
+        if ctx.vtos_period is not None:
+            from core.rc_publish import current_publication
+            from core.vtos_period import verified_vtos_predecessor
+            prior = current_publication(ctx.output_dir)
+            ctx.prior_replay, ctx.prior_gate_events, ctx.vtos_evidence["predecessor"] = (
+                verified_vtos_predecessor(ctx.output_dir, prior, ctx.vtos_period)
+            )
+            return ctx
         if ctx.opening_snapshot is not None and not ctx.opening_snapshot.empty:
             if has_excel:
                 return ctx  # LoadData compares both sources after reading Excel.
@@ -222,9 +292,12 @@ class LoadDataStep(PipelineStep):
         # Sequential path until safe parallel split/validation parity is proven.
         ctx.file_dfs = load_all_data(
             ctx.files_to_process, ctx.input_dir, report_io_path(ctx.report_folder),
-            source_accounting=ctx.source_accounting,
+            source_accounting=ctx.source_accounting, stock_sheets=ctx.stock_sheets,
+            manual_vtos=ctx.vtos_period is not None, legacy_meridiem=ctx.vtos_gate_roles == ("gate_in", "gate_out"),
         )
-        if source_manifest(ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting) != ctx.input_manifest:
+        if source_manifest(ctx.input_dir, ctx.files_to_process,
+                           source_accounting=ctx.source_accounting, gate_window=ctx.vtos_gate_window,
+                           manual_decisions=ctx.manual_decisions_path) != ctx.input_manifest:
             raise DataLoadError('File nguồn thay đổi trong quá trình đọc.')
         if ctx.ton_cu_from_db is not None:
             ctx.file_dfs['ton_cu'] = ctx.ton_cu_from_db.copy()
@@ -249,20 +322,68 @@ class ValidateDataStep(PipelineStep):
     
     def execute(self, ctx: PipelineContext) -> PipelineContext:
         from data.data_validator import validate_dataframes_structure, validate_dataframes_quality
-        from config import REQUIRED_COLUMNS_PER_FILE, DATA_VALIDATION_RULES
+        from config import Col, REQUIRED_COLUMNS_PER_FILE, DATA_VALIDATION_RULES, INBOUND_KEYS, OUTBOUND_KEYS
         from core.rc_integrity import validate_and_scope, stock_attribute_issues
         ctx.notify("Đang kiểm tra chất lượng dữ liệu...", progress=30)
+        if ctx.vtos_period is not None:
+            for key, frame in ctx.file_dfs.items():
+                if key in {"ton_cu", "ton_moi"} or "Hãng KT" not in frame:
+                    continue
+                if Col.OPERATOR not in frame:
+                    frame[Col.OPERATOR] = frame["Hãng KT"]
+                else:
+                    from core.rc_integrity import blank_values
+                    primary, alias = frame[Col.OPERATOR], frame["Hãng KT"]
+                    missing = blank_values(primary)
+                    conflicts = ~missing & ~blank_values(alias) & primary.astype(str).str.strip().ne(alias.astype(str).str.strip())
+                    if conflicts.any():
+                        from data.data_loader import record_source_rows
+                        from utils.rc_excel import write_text_excel
+                        record_source_rows(ctx.source_accounting, frame.loc[conflicts], "rejected", "VTOS_CARRIER_ALIAS_CONFLICT")
+                        write_text_excel(frame.loc[conflicts], report_io_path(ctx.report_folder / "vtos_carrier_alias_conflicts.xlsx"))
+                        raise ValidationError(f"{key}: Hãng khai thác và Hãng KT mâu thuẫn. Xem chứng từ nguồn.")
+                    frame[Col.OPERATOR] = primary.where(~missing, alias)
+            from reports.carrier_scope import carrier_gate_time_issues
+            issues = carrier_gate_time_issues(ctx.file_dfs, ctx.vtos_period.closing, include_invalid=True)
+            if issues:
+                ctx.final_results["carrier_reports"] = {
+                    name: {"status": "BLOCKED", "reasons": list(reasons),
+                           "boundary_rows": reasons.get("UNRESOLVED_REPORT_BOUNDARY", []),
+                           "invalid_time_rows": reasons.get("INVALID_GATE_TIME", [])}
+                    for name, reasons in issues.items()
+                }
         ctx.file_dfs = validate_and_scope(
             ctx.file_dfs, report_io_path(ctx.report_folder), ctx.period_start, ctx.period_end or ctx.run_time,
-            source_accounting=ctx.source_accounting,
+            source_accounting=ctx.source_accounting, vtos_period=ctx.vtos_period,
+            gate_warnings=ctx.early_gate_rows, prior_gate_events=ctx.prior_gate_events,
+            manual_list_replay=ctx.manual_list_replay, period_exceptions=ctx.period_exceptions,
+            sequence_exceptions=ctx.sequence_exceptions,
         )
         if not validate_dataframes_structure(ctx.file_dfs, REQUIRED_COLUMNS_PER_FILE):
             raise ValidationError("Dữ liệu không đủ cấu trúc tối thiểu.")
         ctx.quality_warnings = validate_dataframes_quality(ctx.file_dfs, DATA_VALIDATION_RULES)
         ctx.quality_warnings.extend(stock_attribute_issues(ctx.file_dfs))
+        if ctx.period_exceptions:
+            count = sum(map(len, ctx.period_exceptions))
+            ctx.vtos_evidence["unresolved_period_rows"] = count
+            ctx.quality_warnings.append(f"{count} dòng chưa xác định được kỳ. Xem outside_period.xlsx.")
+        if ctx.sequence_exceptions:
+            count = sum(map(len, ctx.sequence_exceptions))
+            ctx.vtos_evidence["sequence_review_rows"] = count
+            ctx.quality_warnings.append(f"{count} lượt cần so chuỗi chứng từ. Xem manual_sequence_review.xlsx.")
+        if ctx.vtos_period is not None:
+            from core.vtos_period import gate_event_keys
+            ctx.vtos_evidence["gate_event_keys"] = sorted(
+                digest for role in ("gate_in", "gate_out") for digest in gate_event_keys(ctx.file_dfs[role], role)
+            )
+            count = sum(map(len, ctx.early_gate_rows))
+            ctx.vtos_evidence["gate_before_opening"] = count
+            if count:
+                ctx.quality_warnings.append(
+                    f"{count} dòng GATE có giờ trước mốc tồn đầu, được giữ theo danh sách VTOS đã xác nhận."
+                )
         if ctx.period_start is None:
             ctx.quality_warnings.append('Single mode: chưa có mốc đầu kỳ tường minh; xác minh bộ file nguồn.')
-        from config import Col, INBOUND_KEYS, OUTBOUND_KEYS
         missing = [key for key in (*INBOUND_KEYS, *OUTBOUND_KEYS) if key not in ctx.file_dfs]
         if missing:
             ctx.quality_warnings.append('Nguồn không cung cấp (cần xác nhận không phát sinh): ' + ', '.join(missing))
@@ -288,6 +409,8 @@ class ReconcileStep(PipelineStep):
         ctx.main_results = perform_reconciliation(
             ctx.file_dfs, report_io_path(ctx.report_folder), ctx.run_time,
             period_scoped=ctx.period_start is not None and ctx.period_end is not None,
+            retain_replay_stock=ctx.vtos_period is not None,
+            manual_list_replay=ctx.manual_list_replay,
         )
         
         if not ctx.main_results:
@@ -295,6 +418,74 @@ class ReconcileStep(PipelineStep):
                 "Quá trình đối soát chính không thành công.",
                 {"step": "perform_reconciliation", "run_time": str(ctx.run_time)}
             )
+        if ctx.vtos_period is not None:
+            from config import Col
+            from core.vtos_period import stock_attribute_differences
+            from core.rc_integrity import snapshot_digest
+            from utils.rc_excel import write_text_excel
+            main = ctx.main_results
+            replay, raw = main["vtos_replayed_stock"], ctx.file_dfs["ton_moi"]
+            from core.manual_reconciliation import calculate_manual_stock, evaluate_manual_reconciliation
+            manual_stock = replay if ctx.manual_list_replay else calculate_manual_stock(ctx.file_dfs)
+            main["manual_b11"] = manual_stock
+            ctx.vtos_evidence["b11_stock_rows"] = len(manual_stock)
+            reviewed = evaluate_manual_reconciliation(
+                ctx.file_dfs, manual_stock, decisions_path=ctx.manual_decisions_path,
+                period_exceptions=pd.concat(ctx.period_exceptions, ignore_index=True) if ctx.period_exceptions else None,
+                sequence_exceptions=pd.concat(ctx.sequence_exceptions, ignore_index=True) if ctx.sequence_exceptions else None,
+            )
+            main["manual_reconciliation"] = reviewed
+            main["manual_approved_stock"] = reviewed["approved_stock"]
+            main["manual_stock_approved"] = reviewed["approved_stock"] is not None
+            main["manual_approval_digest"] = reviewed["approval_digest"]
+            ctx.vtos_evidence["manual_reconciliation"] = {
+                "status": "APPROVED" if main["manual_stock_approved"] else "PENDING",
+                "pending_count": reviewed["pending_count"],
+                "approval_digest": reviewed["approval_digest"],
+            }
+            ctx.vtos_evidence["manual_stock_approved"] = main["manual_stock_approved"]
+            ctx.vtos_evidence["manual_approval_digest"] = main["manual_approval_digest"]
+            if ctx.manual_approval_pending:
+                ctx.quality_warnings.append("Còn chứng từ cần xử lý đến B14. Kết quả dùng để kiểm tra, chưa chốt tồn.")
+            raw_delta = stock_attribute_differences(replay, raw)
+            main["vtos_attribute_differences"] = raw_delta
+            main["vtos_gate_warnings"] = (
+                pd.concat(ctx.early_gate_rows, ignore_index=True) if ctx.early_gate_rows else pd.DataFrame()
+            ).reindex(columns=[Col.CONTAINER, Col.MOVE_TYPE, Col.SOURCE_FILE, "SourceSheet",
+                               "SourceRow", "SourceSHA256", Col.TRANSACTION_TIME, "TransactionTimeField",
+                               "OriginalTransactionTime", "WarningReason"])
+            main["counts"]["ton_phat_lai"] = len(replay)
+            ctx.vtos_evidence.update(
+                replay_stock_rows=len(replay),
+                replay_snapshot_digest=snapshot_digest(replay),
+                raw_vtos_stock_rows=len(raw),
+                raw_vtos_snapshot_digest=snapshot_digest(raw),
+                closing_attribute_differences=raw_delta["ThuocTinh"].value_counts().to_dict(),
+            )
+            if not raw_delta.empty:
+                ctx.quality_warnings.append(f"{len(raw_delta)} thuộc tính khác nhau giữa tồn phát lại và tồn VTOS.")
+            if ctx.prior_replay is not None:
+                opening = ctx.file_dfs["ton_cu"]
+                prior_ids = set(ctx.prior_replay[Col.CONTAINER])
+                opening_ids = set(opening[Col.CONTAINER])
+                missing = sorted(prior_ids - opening_ids)
+                extra = sorted(opening_ids - prior_ids)
+                ctx.vtos_evidence["handover"] = {
+                    "prior_rows": len(prior_ids), "opening_rows": len(opening_ids),
+                    "missing": len(missing), "extra": len(extra),
+                }
+                if missing or extra:
+                    differences = pd.DataFrame(
+                        [(cid, "MISSING_IN_OPENING") for cid in missing] + [(cid, "EXTRA_IN_OPENING") for cid in extra],
+                        columns=[Col.CONTAINER, "Exception"],
+                    )
+                    write_text_excel(differences, report_io_path(ctx.report_folder / "vtos_handover_ids.xlsx"))
+                    raise ValidationError("Danh sách tồn đầu khác tồn phát lại kỳ trước. Xem vtos_handover_ids.xlsx.")
+                handover = stock_attribute_differences(ctx.prior_replay, opening)
+                main["vtos_handover_differences"] = handover
+                ctx.vtos_evidence["handover"]["attribute_differences"] = handover["ThuocTinh"].value_counts().to_dict()
+                if not handover.empty:
+                    ctx.quality_warnings.append(f"{len(handover)} thuộc tính thay đổi giữa hai bản bàn giao.")
         
         return ctx
 
@@ -310,6 +501,16 @@ class CrossCheckStep(PipelineStep):
         ctx.notify("Đang chạy kiểm tra chéo (SourceKey)...", progress=60)
         
         from core.advanced_checker import perform_simple_reconciliation
+        if ctx.manual_list_replay:
+            from config import Col
+            from core.manual_reconciliation import calculate_manual_stock
+            from core.rc_integrity import verify_inventory_counts
+            computed = calculate_manual_stock(ctx.file_dfs)
+            calculated = set(computed[Col.CONTAINER])
+            raw = set(ctx.file_dfs["ton_moi"][Col.CONTAINER])
+            ctx.simple_results = {"khop": calculated & raw, "thieu": calculated - raw, "thua": raw - calculated}
+            verify_inventory_counts(ctx.main_results, ctx.simple_results)
+            return ctx
         ctx.simple_results = perform_simple_reconciliation(ctx.file_dfs)
         from core.rc_integrity import verify_inventory_counts
         verify_inventory_counts(ctx.main_results, ctx.simple_results)
@@ -406,6 +607,24 @@ class BuildResultsStep(PipelineStep):
             "time_slot": ctx.time_slot,
             "run_id": ctx.run_id
         }
+        if ctx.vtos_period is not None:
+            from reports.carrier_scope import earliest_carrier_movement_start, gate_export_inputs, matching_stock_source, prior_report_sources
+            start, end, declaration = ctx.carrier_gate_coverage
+            earliest = earliest_carrier_movement_start(ctx.vtos_period.closing)
+            relevant_prior = prior_report_sources(ctx.output_dir, ctx.vtos_evidence["predecessor"], earliest)
+            ctx.final_results["carrier_report_context"] = {
+                "closing": ctx.vtos_period.closing,
+                "opening": ctx.vtos_period.opening,
+                "stock_source": matching_stock_source(ctx.input_manifest.get("ton_moi"), ctx.vtos_period.closing),
+                "approved_stock": ctx.main_results["manual_approved_stock"],
+                "approval_digest": ctx.main_results["manual_approval_digest"],
+                "sources": [{
+                    "opening": start,
+                    "closing": end,
+                    "declaration": declaration,
+                    "source": gate_export_inputs(ctx.input_manifest),
+                }, *relevant_prior],
+            }
         
         return ctx
 
@@ -425,7 +644,11 @@ class GenerateReportsStep(PipelineStep):
         try:
             ctx.final_results['report_folder'] = io_folder
             create_reports(ctx.final_results)
+            if any(report["status"] == "BLOCKED" for report in ctx.final_results.get("carrier_reports", {}).values()):
+                ctx.quality_warnings.append("Có báo cáo hãng chưa đủ căn cứ. Xem Pham_Vi_Hang trong báo cáo tổng hợp theo hãng.")
             ctx.report_hashes = inspect_reports(io_folder, ctx.final_results)
+            if ctx.vtos_period is not None:
+                ctx.vtos_evidence["carrier_gate_audit"] = True
         finally:
             ctx.final_results['report_folder'] = ctx.report_folder
         if ctx.final_results.get('report_errors'):
@@ -448,10 +671,13 @@ class NotifyAndSaveStep(PipelineStep):
         if ctx.period_start is None or ctx.period_end is None:
             ctx.notify('Chỉ xem trước; không cập nhật lịch sử hoặc kết quả chính thức.', progress=95)
             return ctx
+        if ctx.manual_approval_pending:
+            ctx.notify("Giữ kết quả để kiểm tra B14, chưa cập nhật tồn bàn giao.", progress=95)
+            return ctx
         ctx.notify('Chuẩn bị trạng thái mới (chưa công bố)...', progress=90)
         state_dir = prepare_state(ctx.output_dir, ctx.run_id, HistoryDatabase.DB_FILENAME)
         history = HistoryDatabase(state_dir, migrate_legacy=True)
-        snapshot = ctx.file_dfs['ton_moi']
+        snapshot = ctx.main_results["manual_approved_stock"] if ctx.vtos_period is not None else ctx.file_dfs['ton_moi']
         saved = history.save_daily_snapshot_with_slot(snapshot, ctx.run_time, ctx.time_slot)
         if saved != len(snapshot):
             raise ReportGenerationError('Snapshot không lưu đủ số container.')
@@ -461,6 +687,7 @@ class NotifyAndSaveStep(PipelineStep):
         history.save_run(ctx.final_results)
         saved_results = ctx.final_results.copy()
         saved_results.pop('carrier_report_expected', None)
+        saved_results.pop('carrier_report_context', None)
         saved_results['operator_analysis_result'] = ctx.operator_analysis_result.copy()
         saved_results['operator_analysis_result'].pop('carrier_scope', None)
         save_results(saved_results, state_dir)
@@ -531,6 +758,8 @@ class ReconciliationPipeline:
             try:
                 if ctx.period_start is None or ctx.period_end is None:
                     write_manifest(ctx, 'PREVIEW')
+                elif ctx.manual_approval_pending:
+                    write_manifest(ctx, "REVIEW_REQUIRED")
                 else:
                     write_manifest(ctx, 'SUCCESS')
                     publish_state(ctx.output_dir, ctx.run_id, ctx.report_folder)

@@ -28,19 +28,11 @@ python main.py           # CLI/Backend
 streamlit run app.py     # Web Dashboard
 ```
 
-### Cách 2: Build Single EXE (Production)
+### Cách 2: Đóng gói ứng dụng Windows
 
-```powershell
-# 1. Cài PyInstaller (nếu chưa có)
-pip install pyinstaller
-
-# 2. Build EXE từ spec file
-pyinstaller app_gui.spec
-
-# 3. File EXE sẽ được tạo tại:
-#    dist/ContainerReconciliation_V5.4.exe
-```
-
+1. Trong môi trường Python dùng để dựng ứng dụng, chạy `python -m pip install -r requirements.txt` rồi chạy `.\build.bat`.
+2. Chép `dist\ContainerReconciliation_V5.7.exe` vào một thư mục có quyền ghi và mở tệp. Tên tệp được giữ để tương thích; cửa sổ hiển thị phiên bản ứng dụng. Các thư mục đầu vào, kết quả và nhật ký nằm cạnh EXE.
+3. Bản desktop đã chứa bản dịch và cấu hình hãng mặc định. Để dùng cấu hình hãng riêng, đặt `config_mappings.json` cạnh EXE. Nếu cần giao diện web, chạy `python -m streamlit run app.py` từ thư mục mã nguồn.
 ---
 
 ## 📁 Cấu Trúc Thư Mục Cần Thiết
@@ -59,7 +51,7 @@ pyinstaller app_gui.spec
 │   └── vi.json
 ├── 📄 config_mappings.json # Cấu hình mapping hãng tàu
 ├── 📄 email_config.json    # Cấu hình email (tùy chọn)
-└── 📄 ContainerReconciliation_V5.4.exe
+└── 📄 ContainerReconciliation_V5.7.exe
 ```
 
 ---
@@ -79,7 +71,7 @@ pyinstaller app_gui.spec
 
 ### 2. Chạy Đối Soát
 
-1. Mở ứng dụng `ContainerReconciliation_V5.4.exe`
+1. Mở ứng dụng `ContainerReconciliation_V5.7.exe`
 2. Click **"Run Reconciliation"**
 3. Đợi xử lý xong
 4. Kết quả xuất trong `data_output/Report_N...`

@@ -263,6 +263,11 @@ def _read_carrier_attachment(path, label, operator_name, date_str, max_size_mb):
                 if not row[idx] or registry.resolve(row[owner_idx]) != operator_name:
                     raise ValueError(f'Có dòng chưa xác nhận thuộc hãng {operator_name} trong {path.name}.')
                 count += 1
+        import re
+        props = {p.name: p.value for p in book.custom_doc_props}
+        if (props.get("Carrier") != operator_name or props.get("StockBasis") != "B14_APPROVED"
+                or not re.fullmatch("[0-9a-f]{64}", str(props.get("ApprovalDigest", "")))):
+            raise ValueError(f"File {path.name} thiếu xác nhận tồn B14 của hãng.")
     finally:
         book.close()
     if count == 0:
@@ -344,6 +349,11 @@ class OperatorEmailSender:
             "recipients": []
         }
         
+        from reports.carrier_scope import CarrierRegistry
+        if operator_name not in CarrierRegistry().recipients:
+            result["message"] = "Hãng chỉ theo dõi nội bộ."
+            return result
+
         # Check config
         op_config = OPERATOR_EMAIL_CONFIG.get(operator_name, {})
         if not op_config.get("enabled", False):

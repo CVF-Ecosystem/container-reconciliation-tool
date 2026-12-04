@@ -16,6 +16,7 @@ from datetime import datetime, date
 from typing import Dict, List, Optional, Tuple, Callable, Any
 from collections import defaultdict
 import pandas as pd
+from unidecode import unidecode
 
 import config
 from config import Col
@@ -518,6 +519,11 @@ def group_files_by_date_slot(input_dir: Path) -> Dict[DateSlot, Dict[str, str]]:
     return dict(grouped)
 
 
+def is_checked_stock_reference(filename: str) -> bool:
+    stem = unidecode(Path(filename).stem).upper()
+    return bool(re.match(r"^TON[\W_]+MOI[\W_]+SAU[\W_]+(?:KTRA|KIEM[\W_]+TRA)(?:[\W_]|$)", stem))
+
+
 def identify_file_type(filename: str) -> Optional[str]:
     """
     Xác định loại file dựa trên tên file và FILE_PATTERNS trong config.
@@ -532,6 +538,10 @@ def identify_file_type(filename: str) -> Optional[str]:
     Returns:
         Loại file (vd: 'ton_cu', 'ton_moi', 'gate_combined', ...)
     """
+    if is_checked_stock_reference(filename):
+        return None
+    if re.match(r"^TON[\W_]+VTOS(?:[\W_]|$)", unidecode(Path(filename).stem).upper()):
+        return "ton_moi"
     filename_upper = filename.upper()
     
     # V5.7: Định nghĩa thứ tự ưu tiên match
@@ -1371,6 +1381,47 @@ class BatchProcessor:
         return self.results
 
     
+    def run_vtos_batch(self, config_path) -> List[Dict]:
+        """Process explicit VTOS periods or resume their verified completed prefix."""
+        from core.rc_manifest import read_manifest
+        from core.vtos_period import completed_vtos_batch_prefix, load_vtos_batch
+        from core_logic import run_full_reconciliation_process
+
+        periods = load_vtos_batch(config_path, self.input_dir)
+        completed = completed_vtos_batch_prefix(self.output_dir, periods)
+        self.results = []
+        failed = False
+        for index, (folder, period, decisions) in enumerate(periods):
+            self.update_progress(index * 100 // len(periods))
+            slot = DateSlot(period.closing.date(), period.slot)
+            base = {"slot": slot, "date": slot.date_value}
+            if failed:
+                self.results.append(dict(base, success=False, status="BLOCKED",
+                                         error="Kỳ trước chưa có tồn chốt để bàn giao."))
+                continue
+            try:
+                if index < len(completed):
+                    report, manifest = completed[index]
+                    status = "RESUMED"
+                else:
+                    report = run_full_reconciliation_process(
+                        folder, self.output_dir, update_status=self.update_status, vtos_period=period,
+                        manual_decisions_path=decisions,
+                    )
+                    manifest = read_manifest(report)
+                    status = manifest["status"]
+                complete = status in {"SUCCESS", "RESUMED"}
+                failed = not complete
+                self.results.append(dict(base, success=complete, status=status, report_folder=report,
+                                         data_status=manifest["data_status"], vtos_period=manifest["vtos_period"]))
+            except Exception as exc:
+                logging.exception("Kỳ VTOS thất bại: %s", slot)
+                self.results.append(dict(base, success=False, status="FAILED", error=str(exc)))
+                failed = True
+        self.update_progress(100)
+        self.update_status(f'Đã xử lý batch VTOS: {sum(bool(r.get("success")) for r in self.results)}/{len(periods)} kỳ.')
+        return self.results
+
     def _process_single_day(self, target_date: date, is_first_day: bool) -> Dict:
         return self._process_single_slot(DateSlot(target_date, None), is_first_day)
     

@@ -22,6 +22,8 @@ def get_app_dir():
         return Path(__file__).resolve().parent
 
 BASE_DIR = get_app_dir()
+LOCALES_DIR = Path(__file__).resolve().parent / "locales"
+GUI_SETTINGS_FILE = BASE_DIR / "gui_settings.ini"
 INPUT_DIR = BASE_DIR / "data_input"
 OUTPUT_DIR = BASE_DIR / "data_output"
 LOG_DIR = BASE_DIR / "logs"
@@ -54,6 +56,7 @@ class Col:
     XE_RA_CONG = 'Xe ra cổng'
     NGAY_NHAP_BAI = 'Ngày nhập bãi'
     NGAY_RA_BAI = 'Ngày ra bãi'
+    RESTOW_COMPLETED = 'Ngày hoàn tất'
     LOAI_CONT = 'Loại cont'  # SOC/COC
 
 import json
@@ -94,6 +97,12 @@ CARRIER_TIME_POLICY_DEFAULTS = {
         'ca_chieu': {'from': '08:00', 'to': '15:00', 'cross_day': False},
         'description': 'Ca sáng 15h hôm trước đến 8h, ca chiều 8h đến 15h.',
     },
+    'Vosco': {
+        'mode': 'split',
+        'ca_sang': {'from': '08:00', 'to': '08:00', 'cross_day': True},
+        'ca_chieu': {'from': '08:00', 'to': '15:00', 'cross_day': False},
+        'description': 'Ca sáng 8h hôm trước đến 8h, ca chiều 8h đến 15h.',
+    },
 }
 
 # --- VALIDATION 2: CHẤT LƯỢNG CHUYÊN SÂU (Nghiêm ngặt) ---
@@ -124,11 +133,12 @@ FILE_PATTERNS = {
     "ton_moi": ["TON MOI", "TỒN MỚI", "CURRENT"],
 }
 REQUIRED_FILES = ["ton_moi"]
+STOCK_SOURCE_ROLES = ("ton_cu", "ton_moi")
 
 # --- RECONCILIATION LOGIC ---
 TIME_PRIORITY_COLS = [
     Col.NGAY_RA_BAI, Col.XE_RA_CONG, Col.CONT_RA_BAI,
-    Col.XE_VAO_CONG, Col.CONT_VAO_BAI, Col.NGAY_NHAP_BAI
+    Col.XE_VAO_CONG, Col.CONT_VAO_BAI, Col.NGAY_NHAP_BAI, Col.RESTOW_COMPLETED
 ]
 
 # Dành cho Logic Chính (Rule Engine)
@@ -183,7 +193,7 @@ class MainResultKeys:
 # --- EMAIL NOTIFICATION CONFIGURATION ---
 # Ưu tiên đọc từ Environment Variables (an toàn hơn INI file)
 # INI file chỉ dùng làm fallback cho các setting không nhạy cảm (smtp_server, port, v.v.)
-ini_path = BASE_DIR / "gui_settings.ini"
+ini_path = GUI_SETTINGS_FILE
 SMTP_PASSWORD_OPTIONS = ("sender_password", "smtp_password")
 email_config = {}
 if ini_path.exists():

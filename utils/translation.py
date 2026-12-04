@@ -4,8 +4,10 @@ from pathlib import Path
 from typing import Dict
 import configparser
 
+from config import GUI_SETTINGS_FILE, LOCALES_DIR
+
 class Translator:
-    def __init__(self, locales_dir: Path = Path("locales")):
+    def __init__(self, locales_dir: Path = LOCALES_DIR):
         self.locales_dir = locales_dir
         self.translations: Dict[str, Dict[str, str]] = {}
         self.language = self._load_saved_language()  # V5.0: Load from settings
@@ -15,7 +17,7 @@ class Translator:
         """V5.0: Load language from gui_settings.ini."""
         try:
             config = configparser.ConfigParser()
-            settings_file = Path("gui_settings.ini")
+            settings_file = GUI_SETTINGS_FILE
             if settings_file.exists():
                 config.read(settings_file)
                 return config.get('Appearance', 'language', fallback='vi')

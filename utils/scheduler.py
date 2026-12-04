@@ -17,7 +17,10 @@ import configparser
 class TaskScheduler:
     """Simple task scheduler for daily runs."""
     
-    def __init__(self, config_path: Path = Path("gui_settings.ini")):
+    def __init__(self, config_path: Optional[Path] = None):
+        if config_path is None:
+            from config import GUI_SETTINGS_FILE
+            config_path = GUI_SETTINGS_FILE
         self.config_path = config_path
         self.running = False
         self.thread: Optional[threading.Thread] = None

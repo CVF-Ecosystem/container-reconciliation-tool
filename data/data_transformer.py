@@ -21,7 +21,7 @@ def clean_column_names(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _parse_datetime(value):
+def _parse_datetime(value, *, legacy_meridiem=False):
     if pd.isna(value):
         return pd.NaT
     if isinstance(value, (datetime, date, pd.Timestamp)):
@@ -29,6 +29,11 @@ def _parse_datetime(value):
     if not isinstance(value, str):
         return pd.NaT  # unformatted numeric Excel serial: require source profile
     value = value.strip()
+    if legacy_meridiem and re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4} \d{1,2}:\d{2}:\d{2} [AP]M", value, re.IGNORECASE):
+        try:
+            return pd.Timestamp(datetime.strptime(value.upper(), "%m/%d/%Y %I:%M:%S %p"))
+        except ValueError:
+            return pd.NaT
     match = re.fullmatch(r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})(.*)', value)
     if match:
         year, month, day, rest = match.groups()
@@ -55,17 +60,23 @@ def _has_explicit_time(value):
     return isinstance(value, str) and bool(re.search(r"[ T]\d{1,2}:\d{2}", value))
 
 
-def standardize_datetime_columns(df: pd.DataFrame) -> pd.DataFrame:
+def standardize_datetime_columns(df: pd.DataFrame, *, preserve_original=False, legacy_meridiem=False) -> pd.DataFrame:
     for col in TIME_PRIORITY_COLS:
         if col in df:
+            if preserve_original:
+                df[f"OriginalTime:{col}"] = df[col]
             precision = f'TimePrecise:{col}'
             if precision not in df:
                 df[precision] = df[col].map(_has_explicit_time)
-            df[col] = pd.to_datetime(df[col].map(_parse_datetime), errors='coerce')
+            if col != Col.RESTOW_COMPLETED:
+                df[col] = pd.to_datetime(
+                    df[col].map(lambda value: _parse_datetime(value, legacy_meridiem=legacy_meridiem)),
+                    errors='coerce',
+                )
     return df
 
 
-def assign_transaction_time(df: pd.DataFrame) -> pd.DataFrame:
+def assign_transaction_time(df: pd.DataFrame, *, legacy_meridiem=False, preserve_original=False) -> pd.DataFrame:
     """Use direction-specific precise time; a date alone is not an event timestamp."""
     df[Col.TRANSACTION_TIME] = pd.NaT
     df['TransactionTimeField'] = ''
@@ -75,14 +86,37 @@ def assign_transaction_time(df: pd.DataFrame) -> pd.DataFrame:
     }
     if Col.MOVE_TYPE not in df:
         return df
+    restow = pd.Series(False, index=df.index)
+    if Col.RESTOW_COMPLETED in df and Col.SOURCE_KEY in df:
+        restow = df[Col.SOURCE_KEY].isin(['nhap_shifting', 'xuat_shifting'])
+        classified = restow & df[Col.MOVE_TYPE].isin(['IN', 'OUT'])
+        if classified.any():
+            raw_completion = df.loc[classified, Col.RESTOW_COMPLETED]
+            precision_column = f'TimePrecise:{Col.RESTOW_COMPLETED}'
+            precision = (df.loc[classified, precision_column].fillna(False).astype(bool)
+                         if precision_column in df else raw_completion.map(_has_explicit_time))
+            completion = pd.to_datetime(
+                raw_completion.loc[precision].map(lambda value: _parse_datetime(value, legacy_meridiem=legacy_meridiem)),
+                errors='coerce',
+            ).dropna()
+            df.loc[completion.index, Col.TRANSACTION_TIME] = completion
+            df.loc[completion.index, 'TransactionTimeField'] = Col.RESTOW_COMPLETED
     for direction, cols in priorities.items():
         for col in cols:
             if col not in df:
                 continue
             precise = df.get(f'TimePrecise:{col}', df[col].map(_has_explicit_time)).fillna(False).astype(bool)
-            mask = df[Col.MOVE_TYPE].eq(direction) & df[Col.TRANSACTION_TIME].isna() & precise & df[col].notna()
+            mask = ~restow & df[Col.MOVE_TYPE].eq(direction) & df[Col.TRANSACTION_TIME].isna() & precise & df[col].notna()
             df.loc[mask, Col.TRANSACTION_TIME] = df.loc[mask, col]
             df.loc[mask, 'TransactionTimeField'] = col
+    if preserve_original:
+        original = pd.Series(None, index=df.index, dtype="object")
+        for name in TIME_PRIORITY_COLS:
+            source = f"OriginalTime:{name}"
+            if source in df:
+                matches = df["TransactionTimeField"].eq(name)
+                original.loc[matches] = df.loc[matches, source]
+        df["OriginalTransactionTime"] = original
     return df
 
 

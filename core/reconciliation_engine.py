@@ -91,7 +91,9 @@ def identify_pending_shifting(df_all_moves: pd.DataFrame, df_ton_moi: pd.DataFra
     return pending
 
 
-def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Path, run_time: datetime, *, period_scoped: bool = False) -> Dict[str, Any]:
+def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Path, run_time: datetime, *,
+                           period_scoped: bool = False, retain_replay_stock: bool = False,
+                           manual_list_replay: bool = False) -> Dict[str, Any]:
     """
     Execute the main reconciliation logic (Rule Engine).
     
@@ -144,6 +146,9 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
 
     df_final_state = df_all_moves_sorted.drop_duplicates(subset=[Col.CONTAINER], keep='first')
     df_ton_ly_thuyet = df_final_state[df_final_state[Col.MOVE_TYPE] == 'IN']
+    if manual_list_replay:
+        from core.manual_reconciliation import calculate_manual_stock
+        df_ton_ly_thuyet = calculate_manual_stock(file_dfs)
     
     df_ton_moi = file_dfs.get('ton_moi', pd.DataFrame())
     if df_ton_moi.empty: return {}
@@ -151,7 +156,7 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
 
     set_lythuyet = set(df_ton_ly_thuyet[Col.CONTAINER])
     set_thucte = set(df_ton_moi[Col.CONTAINER])
-    if period_scoped:
+    if period_scoped and not manual_list_replay:
         replay = movement_sequence(file_dfs)
         if replay["expected"] != set_lythuyet or replay["balance"] != len(set_lythuyet):
             raise ValidationError("Tồn lý thuyết sai tập container hoặc số lượng theo chuỗi IN/OUT.")
@@ -266,7 +271,7 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
     df_all_moves_sorted = df_all_moves_sorted.copy()
     df_all_moves_sorted.loc[df_all_moves_sorted[Col.SOURCE_KEY].eq('ton_cu'), Col.TRANSACTION_TIME] = pd.NaT
     df_timeline = df_all_moves_sorted[existing_timeline_cols].copy()
-    return {
+    result = {
         "ton_chuan": df_ton_chuan,
         "operator_mismatch": operator_mismatch,
         "sai_thong_tin": df_sai_thong_tin_thuc,
@@ -300,3 +305,7 @@ def perform_reconciliation(file_dfs: Dict[str, pd.DataFrame], report_folder: Pat
             "explained_documentary_gaps": explained_documentary_gaps,
         }
     }
+    if retain_replay_stock:
+        from core.vtos_period import canonical_replay_stock
+        result["vtos_replayed_stock"] = canonical_replay_stock(df_ton_ly_thuyet)
+    return result

@@ -185,12 +185,11 @@ def test_bulk_export_holds_conflict_across_stock_and_legacy_movements(tmp_path):
     closing = pd.DataFrame({Col.CONTAINER: ['STOCK-B', 'DISPUTED'], Col.OPERATOR: ['VFC', 'VFC']})
     result = export_all_operators(movements, closing, 'N12.1.2026', tmp_path, parallel=False)
 
-    assert set(result) == {'VIMC Lines', 'Vinafco'}
+    assert set(result) == {'VIMC Lines'}
     assert result['VIMC Lines']['ton_bai'] is None
-    assert result['Vinafco']['bien_dong'] is None
+    assert not list(tmp_path.glob('*Vinafco*.xlsx'))
     for carrier, label, sheet, cid in (
         ('VIMC Lines', 'bien_dong', 'BIEN DONG', 'MOVEMENT-A'),
-        ('Vinafco', 'ton_bai', 'TON BAI', 'STOCK-B'),
     ):
         path = result[carrier][label]
         assert path.name == f'{sheet} - {carrier} - N12.1.2026.xlsx'

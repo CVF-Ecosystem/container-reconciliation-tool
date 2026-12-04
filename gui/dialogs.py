@@ -19,7 +19,7 @@ except ImportError:
 import config
 from utils.gui_translator import gui_translator, t
 
-SETTINGS_FILE = Path("gui_settings.ini")
+SETTINGS_FILE = config.GUI_SETTINGS_FILE
 
 
 def write_gui_settings(settings, path):
