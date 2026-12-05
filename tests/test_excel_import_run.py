@@ -93,6 +93,18 @@ def test_unconfirmed_gate_holds_publication_without_inventing_a_b14_case(tmp_pat
     assert period["opening_snapshot"] is None
     assert period["opening_stock_source"]["path"] == str(source / "TON CU.xlsx")
     assert period["manual_reconciliation"]["pending_count"] == 0
+    assert result.staff_workbook is not None, result.error
+    assert result.staff_workbook.name == "Đối soát tồn bãi.xlsx"
+    assert result.staff_workbook.parent.name == "2026-11-23 08h00"
+    assert result.staff_workbook.parent.parent.name == "Báo cáo đối soát"
+    staff = load_workbook(result.staff_workbook, read_only=True)
+    try:
+        assert staff.active.title == "Tổng hợp"
+        assert "Tồn đối soát" in staff.sheetnames
+    finally:
+        staff.close()
+    reused, = run_excel_import(plan, tmp_path / "out", prior_results={result.key: result})
+    assert reused.staff_workbook == result.staff_workbook
     assert period["manual_stock_approved"] is False
     assert period["complete_gate_export_confirmed"] is False
     assert not (result.report_folder.parent / "rc2_current.json").exists()

@@ -176,7 +176,7 @@ def _probe(path):
     stamp_columns = {_header_key(label) for label in TIME_PRIORITY_COLS}
     try:
         with closing(load_workbook(path, read_only=True, data_only=True)) as book:
-            if "B14_Cases" in book.sheetnames:
+            if "B14_Cases" in book.sheetnames or "Cần kiểm tra" in book.sheetnames:
                 from utils.manual_decisions import read_manual_decisions
 
                 decisions = path.suffix.lower() == ".xlsx" and bool(read_manual_decisions(path)["decisions"])

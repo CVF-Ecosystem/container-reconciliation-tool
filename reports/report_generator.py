@@ -9,6 +9,11 @@ from config import Col
 from reports.movement_summary import create_vosco_movement_summary, generate_full_movement_report
 from utils.rc_excel import excel_cell_token
 
+def _column_width(series, heading):
+    longest = series.astype("string").str.len().max()
+    return min(max(len(str(heading)), int(longest) if pd.notna(longest) else 0) + 2, 50)
+
+
 def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str) -> None:
     """
     Tự động định dạng file Excel cho dễ đọc.
@@ -38,11 +43,7 @@ def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str
             
             # Auto-adjust column widths
             for i, col in enumerate(df.columns):
-                max_len = max(
-                    df[col].astype(str).apply(len).max(),
-                    len(str(col))
-                ) + 2
-                worksheet.set_column(i, i, min(max_len, 50))
+                worksheet.set_column(i, i, _column_width(df.iloc[:, i], col))
             
             # Freeze top row
             worksheet.freeze_panes(1, 0)
@@ -75,11 +76,7 @@ def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str
             
             # Auto-adjust column widths
             for i, col in enumerate(df.columns, 1):
-                max_len = max(
-                    df[col].astype(str).apply(len).max(),
-                    len(str(col))
-                ) + 2
-                worksheet.column_dimensions[get_column_letter(i)].width = min(max_len, 50)
+                worksheet.column_dimensions[get_column_letter(i)].width = _column_width(df.iloc[:, i - 1], col)
             
             # Freeze top row
             worksheet.freeze_panes = 'A2'

@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 import shutil
+from itertools import count
 import json
 import tempfile
 from typing import Optional
@@ -19,6 +20,36 @@ class ImportRunResult:
     error: str = ""
     source_mapping: dict = field(default_factory=dict)
     input_fingerprint: str = ""
+    staff_workbook: Optional[Path] = None
+
+
+STAFF_REPORTS_DIR = "Báo cáo đối soát"
+STAFF_WORKBOOK = "Đối soát tồn bãi.xlsx"
+
+
+def _write_staff_report(ctx, output_dir):
+    from reports.staff_workbook import write_staff_workbook
+    from utils.rc_excel import report_io_path
+
+    reports = output_dir / STAFF_REPORTS_DIR
+    reports.mkdir(exist_ok=True)
+    label = ctx.period_end.strftime("%Y-%m-%d %Hh%M")
+    for revision in count(1):
+        location = reports / (label if revision == 1 else f"{label} ({revision})")
+        io_location = report_io_path(location)
+        try:
+            io_location.mkdir()
+        except FileExistsError:
+            continue
+        try:
+            draft = io_location / ".dang-tao.xlsx"
+            write_staff_workbook(ctx, draft)
+            draft.replace(io_location / STAFF_WORKBOOK)
+        except Exception:
+            draft.unlink(missing_ok=True)
+            io_location.rmdir()
+            raise
+        return location / STAFF_WORKBOOK
 
 
 def _hash_file(path):
@@ -129,7 +160,8 @@ def run_excel_import(plan, output_dir, *, decisions=None, gate_confirmations=Non
             previous = prior_results.get(group.key)
             reuse = (previous is not None and previous.status in ("SUCCESS", "REVIEW_REQUIRED")
                      and previous.input_fingerprint == fingerprint and previous.report_folder is not None
-                     and Path(previous.report_folder).is_dir())
+                     and Path(previous.report_folder).is_dir()
+                     and previous.staff_workbook is not None and previous.staff_workbook.is_file())
             if reuse and previous.status == "SUCCESS":
                 reuse = _result_is_published_history(previous)
             if reuse:
@@ -149,6 +181,11 @@ def run_excel_import(plan, output_dir, *, decisions=None, gate_confirmations=Non
             status = "REVIEW_REQUIRED" if ctx.manual_approval_pending else "SUCCESS"
             result = ImportRunResult(group.key, status, ctx.report_folder, source_mapping=origins,
                                      input_fingerprint=fingerprint)
+            if ctx.report_folder is not None:
+                try:
+                    result.staff_workbook = _write_staff_report(ctx, output_dir)
+                except Exception as exc:
+                    result.error = f"Đã đối soát nhưng chưa tạo được tệp báo cáo: {exc}"
         except Exception as exc:
             result = ImportRunResult(group.key, "FAILED", getattr(ctx, "report_folder", None), str(exc), origins)
         results.append(result)

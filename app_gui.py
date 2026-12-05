@@ -438,7 +438,7 @@ F1             Show this help
         from gui.excel_import_dialog import ExcelImportDialog
         current = getattr(self, "excel_import_window", None)
         if current is not None and current.winfo_exists():
-            current.lift()
+            current.show()
             return
         self.excel_import_window = ExcelImportDialog(self, config.OUTPUT_DIR)
 
@@ -474,9 +474,14 @@ F1             Show this help
         try:
             output_dir = config.OUTPUT_DIR
             
-            recent = getattr(self, "latest_report_folder", None)
-            if recent and Path(recent).is_dir():
-                os.startfile(str(recent))
+            staff = getattr(self, "latest_staff_report", None)
+            if staff and Path(staff).is_file():
+                os.startfile(str(staff))
+                return
+            from core.excel_import_run import STAFF_REPORTS_DIR
+            reports = output_dir / STAFF_REPORTS_DIR
+            if reports.is_dir():
+                os.startfile(str(reports))
                 return
             publication = current_publication(output_dir)
             if publication is not None:
@@ -671,6 +676,11 @@ F1             Show this help
             messagebox.showerror("Lỗi", f"Không thể khởi chạy Web Dashboard.\nLỗi: {e}")
 
     def on_closing(self):
+        importer = getattr(self, "excel_import_window", None)
+        if importer is not None and importer.winfo_exists() and importer.busy:
+            messagebox.showinfo("Đang đối soát", "Đóng cửa sổ Nhập Excel để tiếp tục chạy trong nền. "
+                                "Có thể thoát chương trình sau khi báo cáo hoàn tất.", parent=self)
+            return
         if self.streamlit_process:
             self.streamlit_process.terminate()
             self.streamlit_process.wait()

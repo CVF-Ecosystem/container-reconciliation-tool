@@ -45,14 +45,12 @@ class ExcelImportDialog(tk.Toplevel):
         self.title("Nhập Excel")
         self.transient(app)
         self.geometry("880x570")
-        self.grab_set()
         self.minsize(660, 430)
         self.output_dir = Path(output_dir)
         self.paths = []
         self.overrides = {}
         self.decisions = {}
         self.plan = None
-        self.auto_run = False
         self.results = {}
         self.completed_inputs = {}
         self.items = {}
@@ -72,7 +70,7 @@ class ExcelImportDialog(tk.Toplevel):
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(panel, columns=("closing", "status"), selectmode="browse")
-        self.tree.heading("#0", text="Nguồn dữ liệu")
+        self.tree.heading("#0", text="Bộ báo cáo")
         self.tree.heading("closing", text="Mốc tồn cuối")
         self.tree.heading("status", text="Trạng thái")
         self.tree.column("#0", width=320, minwidth=155)
@@ -97,10 +95,11 @@ class ExcelImportDialog(tk.Toplevel):
         footer.grid(row=3, sticky="ew")
         self.edit = ttk.Button(footer, text="Thông tin nguồn…", command=self.edit_selection)
         self.edit.pack(side="left", padx=3)
-        self.open_result = ttk.Button(footer, text="Mở kết quả", command=self.open_report)
+        self.open_result = ttk.Button(footer, text="Mở báo cáo Excel", command=self.open_report)
         self.open_result.pack(side="left", padx=3)
-        self.process = ttk.Button(footer, text="Xử lý", command=self.run)
-        self.process.pack(side="right", padx=3)
+        self.apply_decisions = ttk.Button(footer, text="Nạp bản đã kiểm tra…", command=self.load_decisions)
+        self.apply_decisions.pack(side="left", padx=3)
+        ttk.Button(footer, text="Đóng", command=self.close).pack(side="right", padx=3)
         self.controls()
         self.after(100, self.poll)
 
@@ -111,10 +110,11 @@ class ExcelImportDialog(tk.Toplevel):
         self.notes.configure(state="disabled")
 
     def close(self):
-        if self.busy:
-            self.bell()
-        else:
-            self.destroy()
+        self.withdraw()
+
+    def show(self):
+        self.deiconify()
+        self.lift()
 
     def controls(self):
         item = self.items.get(self.tree.focus())
@@ -122,9 +122,10 @@ class ExcelImportDialog(tk.Toplevel):
             button.state(["disabled" if self.busy else "!disabled"])
         self.edit.state(["!disabled" if item and not self.busy else "disabled"])
         result = self.results.get(item[0].key) if item else None
-        self.open_result.state(["!disabled" if result and result.report_folder and not self.busy else "disabled"])
-        ready = self.plan and any(not group.issues for group in self.plan.groups)
-        self.process.state(["!disabled" if ready and not self.busy else "disabled"])
+        report_ready = result and result.staff_workbook and not self.busy
+        self.open_result.state(["!disabled" if report_ready else "disabled"])
+        can_review = report_ready and result.status == "REVIEW_REQUIRED"
+        self.apply_decisions.state(["!disabled" if can_review else "disabled"])
 
     def pick_files(self):
         chosen = filedialog.askopenfilenames(parent=self, title="Chọn tệp để nhập",
@@ -139,10 +140,11 @@ class ExcelImportDialog(tk.Toplevel):
 
     def add(self, paths):
         self.paths = list(dict.fromkeys([*self.paths, *(Path(p).resolve() for p in paths)]))
-        self.scan(auto_run=True)
+        self.scan()
 
     def background(self, kind, fn):
         self.busy = True
+        self.master.status_label.configure(text="Đang nhận diện Excel…" if kind == "plan" else "Đang đối soát…")
         self.controls()
         def work():
             try:
@@ -151,8 +153,7 @@ class ExcelImportDialog(tk.Toplevel):
                 self.messages.put(("error", str(exc)))
         Thread(target=work, daemon=True).start()
 
-    def scan(self, *, auto_run=False):
-        self.auto_run = auto_run
+    def scan(self):
         self.plan = None
         self.details.set("Đang nhận diện các tệp đã chọn…")
         self.background("plan", lambda: plan_excel_import(self.paths, overrides=self.overrides))
@@ -194,19 +195,25 @@ class ExcelImportDialog(tk.Toplevel):
             self.busy = False
             if kind == "error":
                 self.details.set(value)
-                messagebox.showerror("Nhập Excel", value, parent=self)
+                self.master.status_label.configure(text="Nhập Excel gặp lỗi")
+                if self.winfo_viewable():
+                    messagebox.showerror("Nhập Excel", value, parent=self)
             elif kind == "plan":
                 self.plan = value
                 self.redraw()
-                if self.auto_run and any(not group.issues for group in value.groups):
-                    self.auto_run = False
+                if any(not group.issues for group in value.groups):
                     self.run()
+                else:
+                    self.master.status_label.configure(text="Cần bổ sung tệp hoặc thông tin")
             else:
                 runs, self.completed_inputs = value
                 self.results = {r.key: r for r in runs}
                 for r in runs:
-                    if r.report_folder:
+                    if r.staff_workbook:
                         self.master.latest_report_folder = Path(r.report_folder)
+                        self.master.latest_staff_report = Path(r.staff_workbook)
+                count = sum(bool(r.staff_workbook) for r in runs)
+                self.master.status_label.configure(text=f"Đã tạo {count} báo cáo" if count else "Cần kiểm tra dữ liệu")
                 self.redraw()
             self.controls()
         self.after(100, self.poll)
@@ -218,7 +225,9 @@ class ExcelImportDialog(tk.Toplevel):
         for g in self.plan.groups:
             result = self.results.get(g.key) if self.completed_inputs.get(g.key, (None,))[0] == g else None
             state = STATUS.get(result.status, result.status) if result else ("Cần bổ sung" if g.issues else "Sẵn sàng")
-            label = Path(g.key).name or g.key
+            if result and result.report_folder and result.error and not result.staff_workbook:
+                state = "Chưa tạo được file Excel"
+            label = g.folder.name or g.key
             node = self.tree.insert("", "end", text=label, values=(display_time(g.closing), state))
             self.items[node] = (g, None)
             first = first or node
@@ -232,12 +241,14 @@ class ExcelImportDialog(tk.Toplevel):
         self.selection_changed()
 
     def selection_changed(self):
+        if self.busy:
+            return
         item = self.items.get(self.tree.focus())
         info = list(self.plan.issues) if self.plan else []
         if item:
             group, source = item
             if source:
-                info.extend([str(source.path), *source.issues])
+                info.extend([source.path.name, *source.issues])
             else:
                 if group.opening and group.closing:
                     info.append(f"{display_time(group.opening)} → {display_time(group.closing)}")
@@ -257,21 +268,33 @@ class ExcelImportDialog(tk.Toplevel):
                         manual = period.get("manual_reconciliation", {})
                         if period.get("b11_stock_rows") is not None:
                             info.append(f"Tồn tính theo danh sách: {period['b11_stock_rows']:,} container. "
-                                        f"Cần xử lý B14: {manual.get('pending_count', 0):,} mã.".replace(",", "."))
+                                        f"Chứng từ cần xem: {manual.get('pending_count', 0):,} mã.".replace(",", "."))
                         if period.get("complete_gate_export_confirmed") is False:
                             info.append("Danh sách GATE chưa được xác nhận đầy đủ.")
                     except (OSError, ValueError):
                         pass
-                    info.append(str(result.report_folder))
         self.details.set("\n".join(dict.fromkeys(map(str,info))) or "Chọn nguồn dữ liệu để xem chi tiết.")
         self.controls()
 
     def open_report(self):
         item = self.items.get(self.tree.focus())
         result = self.results.get(item[0].key) if item else None
-        if result and result.report_folder:
-            self.master.latest_report_folder = Path(result.report_folder)
-            os.startfile(str(result.report_folder))
+        if result and result.staff_workbook:
+            try:
+                os.startfile(str(result.staff_workbook))
+                self.master.latest_report_folder = Path(result.report_folder)
+                self.master.latest_staff_report = Path(result.staff_workbook)
+            except OSError as exc:
+                messagebox.showerror("Mở báo cáo Excel", str(exc), parent=self)
+
+    def load_decisions(self):
+        item = self.items.get(self.tree.focus())
+        if item and not self.busy:
+            selected = filedialog.askopenfilename(parent=self, title="Chọn bản Excel đã kiểm tra",
+                                                  filetypes=[("Bản đã kiểm tra", "*.xlsx *.json")])
+            if selected:
+                self.decisions[item[0].key] = Path(selected)
+                self.scan()
 
     def edit_selection(self):
         item = self.items.get(self.tree.focus())
@@ -285,7 +308,6 @@ class EditSource(tk.Toplevel):
         self.dialog, self.group, self.source = dialog, group, source
         self.transient(dialog)
         self.grab_set()
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.title("Thông tin tệp" if source else "Thông tin báo cáo")
         self.body = ttk.Frame(self, padding=14)
         self.body.pack(fill="both", expand=True)
@@ -331,11 +353,6 @@ class EditSource(tk.Toplevel):
         for widget in self.optional_rows:
             widget.pack(fill="x", before=self.expand, pady=3)
         self.expand.destroy()
-
-    def destroy(self):
-        super().destroy()
-        if self.dialog.winfo_exists():
-            self.dialog.grab_set()
 
     def field(self, key, label, value, choices=None):
         row = ttk.Frame(self.body)
