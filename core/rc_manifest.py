@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from time import sleep
 from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -32,7 +33,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def source_manifest(input_dir, selected, *, source_accounting=None):
+def source_manifest(input_dir, selected, *, source_accounting=None, gate_window=None, manual_decisions=None):
     root = Path(input_dir).resolve()
     result = {}
     for key, value in selected.items():
@@ -60,6 +61,21 @@ def source_manifest(input_dir, selected, *, source_accounting=None):
                 })
                 entry.update(status='error', error=reason)
             raise DataLoadError(f'Không đọc được nguồn {value}.', {'role': key, 'reason': reason}) from exc
+    carrier_coverage = root / "vtos_gate_coverage.json"
+    if carrier_coverage.is_file():
+        if carrier_coverage.resolve().parent != root:
+            raise ValueError("Khai báo giờ xuất GATE nằm ngoài thư mục nguồn.")
+        result["carrier_gate_coverage"] = {
+            "file": carrier_coverage.name, "sha256": sha256(carrier_coverage),
+            "bytes": carrier_coverage.stat().st_size,
+        }
+    elif gate_window is not None:
+        result["carrier_gate_coverage"] = {
+            "file": None, "declared_window": [value.isoformat() for value in gate_window],
+        }
+    if manual_decisions is not None:
+        path = Path(manual_decisions)
+        result["manual_decisions"] = {"file": path.name, "sha256": sha256(path), "bytes": path.stat().st_size}
     return result
 
 
@@ -77,6 +93,7 @@ def inspect_reports(folder, results=None):
     from openpyxl import load_workbook
     folder = Path(folder)
     expected = {}
+    required_reports = dict(REQUIRED_REPORTS)
     if results is not None:
         main = results['main_results']
         inv = results['inventory_change_results']
@@ -95,7 +112,18 @@ def inspect_reports(folder, results=None):
             ('8. MASTER_LOG.xlsx','All_Moves'): main.get('master_log'),
             ('8. MASTER_LOG.xlsx','Timeline'): main.get('timeline'),
         }
-    for name, sheets in REQUIRED_REPORTS.items():
+        if "vtos_replayed_stock" in main:
+            from core.vtos_period import INVENTORY_BOOK, REPLAY_SHEET
+            vtos_sheets = {
+                REPLAY_SHEET: main["vtos_replayed_stock"],
+                "Lech_Thuoc_Tinh": main["vtos_attribute_differences"],
+                "Gate_Lech_Gio": main["vtos_gate_warnings"],
+            }
+            if "vtos_handover_differences" in main:
+                vtos_sheets["Lech_Ban_Giao"] = main["vtos_handover_differences"]
+            required_reports[INVENTORY_BOOK] = required_reports[INVENTORY_BOOK] | vtos_sheets.keys()
+            expected.update({(INVENTORY_BOOK, sheet): frame for sheet, frame in vtos_sheets.items()})
+    for name, sheets in required_reports.items():
         path = folder / name
         if not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f'Missing required report: {name}')
@@ -165,7 +193,7 @@ def data_status(ctx):
     elif 'ton_moi' in ctx.file_dfs:
         issues.append('Missing opening stock evidence')
     if ctx.period_start is None or ctx.period_end is None:
-        return 'PREVIEW_ONLY'
+        return 'REVIEW_REQUIRED' if getattr(ctx, 'import_diagnostic_only', False) else 'PREVIEW_ONLY'
     actionable_duplicates = counts.get("duplicates_found", 0) > counts.get("explained_documentary_gaps", 0)
     if issues or actionable_duplicates or any(counts.get(k, 0) for k in (
         'chenh_lech_am', 'chenh_lech_duong', 'sai_thong_tin', 'operator_mismatch',
@@ -196,16 +224,38 @@ def write_manifest(ctx, status, error=None):
         'reports': ctx.report_hashes, 'error': str(error) if error else None,
         'report_errors': ctx.final_results.get('report_errors', []),
     }
+    if ctx.vtos_evidence:
+        payload["vtos_period"] = ctx.vtos_evidence
+        if ctx.main_results.get("manual_stock_approved"):
+            payload["snapshot_digest"] = snapshot_digest(ctx.main_results["manual_approved_stock"])
+        elif "replay_snapshot_digest" in ctx.vtos_evidence:
+            payload["snapshot_digest"] = ctx.vtos_evidence["replay_snapshot_digest"]
+    if ctx.final_results.get("carrier_reports"):
+        payload["carrier_reports"] = ctx.final_results["carrier_reports"]
     temp_path = None
     try:
         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as temp:
             temp_path = Path(temp.name)
             json.dump(payload, temp, ensure_ascii=False, indent=2, default=str)
             temp.flush(); os.fsync(temp.fileno())
-        os.replace(temp_path, folder / 'run_manifest.json')
+        target = folder / 'run_manifest.json'
+        # Windows can briefly hold the previous manifest open while a reader finishes.
+        for delay in (0.05, 0.10, 0.20, None):
+            try:
+                os.replace(temp_path, target)
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                sleep(delay)
     finally:
         if temp_path and temp_path.exists():
             temp_path.unlink()
+
+
+def read_manifest(folder):
+    from utils.rc_excel import report_io_path
+    return json.loads(report_io_path(Path(folder) / "run_manifest.json").read_text(encoding="utf-8"))
 
 
 def verify_saved_snapshot(db, day, slot, frame):
@@ -229,6 +279,7 @@ def verify_saved_snapshot(db, day, slot, frame):
             return False
         start, end = period_for_slot(prev_day, prev_slot)
         return (manifest.get('status') == 'SUCCESS'
+                and not manifest.get("vtos_period")
                 and manifest.get('data_status') == 'NO_KNOWN_EXCEPTION'
                 and manifest.get('time_slot') == prev_slot
                 and pd.Timestamp(manifest.get('period_start')) == pd.Timestamp(start)

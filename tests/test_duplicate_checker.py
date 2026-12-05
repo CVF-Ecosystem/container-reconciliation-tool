@@ -215,10 +215,10 @@ class TestTH4GateoutStillInInventory:
     
     def test_detects_still_in_inventory(self, sample_file_dfs):
         """Should detect containers that are gated out but still in ton_moi."""
+        # The adopted TH4 requires a blank yard-exit field as well as closing presence.
+        assert check_th4_gateout_but_still_in_inventory(sample_file_dfs).empty
+        sample_file_dfs['gate_out'].loc[0, Col.CONT_RA_BAI] = pd.NaT
         result = check_th4_gateout_but_still_in_inventory(sample_file_dfs)
-        
-        # CONT001 is gated out but still in ton_moi
-        assert not result.empty
         assert 'CONT001' in result[Col.CONTAINER].values
 
 

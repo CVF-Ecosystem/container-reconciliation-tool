@@ -1,4 +1,5 @@
 {
+  "gui_import_excel": "Nhập Excel",
   "app_title": "🚢 Báo cáo tồn Bãi Container",
   "reload_button": "🔄 Tải lại kết quả mới nhất",
   "no_data_error": "Không tìm thấy dữ liệu kết quả (latest_results.pkl). Vui lòng chạy python main.py để tạo kết quả.",

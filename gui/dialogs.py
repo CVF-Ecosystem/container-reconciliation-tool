@@ -19,7 +19,7 @@ except ImportError:
 import config
 from utils.gui_translator import gui_translator, t
 
-SETTINGS_FILE = Path("gui_settings.ini")
+SETTINGS_FILE = config.GUI_SETTINGS_FILE
 
 
 def write_gui_settings(settings, path):
@@ -280,6 +280,9 @@ class ExportDialog(ttkb.Toplevel):
         self.title(t("gui_export_dialog_title"))
         self.geometry("520x580")
         self.transient(parent)
+        last_report = getattr(parent, "latest_report_folder", None)
+        self.selected_report = Path(last_report) if last_report else None
+        self.source_output = self.selected_report.parent if self.selected_report else config.OUTPUT_DIR
         self.create_widgets()
     
     def create_widgets(self):
@@ -322,7 +325,7 @@ class ExportDialog(ttkb.Toplevel):
     def load_available_dates(self):
         try:
             from utils.history_db import HistoryDatabase
-            db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
+            db = HistoryDatabase(self.source_output, read_only=True)
             dates = db.get_available_dates(limit=30) if db.db_path.is_file() else []
             if dates:
                 dates_count = len(dates)
@@ -357,7 +360,7 @@ class ExportDialog(ttkb.Toplevel):
         def do_export():
             try:
                 from utils.history_db import HistoryDatabase
-                db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
+                db = HistoryDatabase(self.source_output, read_only=True)
                 start = datetime.strptime(start_entry.get(), '%Y-%m-%d')
                 end = datetime.strptime(end_entry.get(), '%Y-%m-%d')
                 path = db.export_snapshot_range(start, end)
@@ -387,7 +390,7 @@ class ExportDialog(ttkb.Toplevel):
         def do_compare():
             try:
                 from utils.history_db import HistoryDatabase
-                db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
+                db = HistoryDatabase(self.source_output, read_only=True)
                 date1 = datetime.strptime(date1_entry.get(), '%Y-%m-%d')
                 date2 = datetime.strptime(date2_entry.get(), '%Y-%m-%d')
                 result = db.compare_two_dates(date1, date2)
@@ -408,7 +411,7 @@ class ExportDialog(ttkb.Toplevel):
     def show_trend(self):
         try:
             from utils.history_db import HistoryDatabase
-            db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
+            db = HistoryDatabase(self.source_output, read_only=True)
             df = db.get_inventory_trend(days=30)
             if df.empty:
                 messagebox.showinfo("Thông tin", "Chưa có dữ liệu tồn bãi", parent=self)
@@ -426,7 +429,7 @@ class ExportDialog(ttkb.Toplevel):
             return
         try:
             from utils.history_db import HistoryDatabase
-            db = HistoryDatabase(config.OUTPUT_DIR, read_only=True)
+            db = HistoryDatabase(self.source_output, read_only=True)
             path = db.export_container_history(container_id)
             messagebox.showinfo("Thành công", f"Đã xuất lịch sử:\n{path}", parent=self)
             os.startfile(path)
@@ -451,7 +454,7 @@ class ExportDialog(ttkb.Toplevel):
                 return
             
             logging.info(f"[PowerBI] Exporting {days} days data...")
-            output_file = export_for_powerbi(config.OUTPUT_DIR, days=days)
+            output_file = export_for_powerbi(self.source_output, days=days)
             
             if output_file and output_file.exists():
                 messagebox.showinfo(

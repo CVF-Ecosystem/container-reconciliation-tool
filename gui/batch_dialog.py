@@ -2,7 +2,7 @@
 """Dialog xử lý batch nhiều ngày"""
 
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 import logging
 from pathlib import Path
 from datetime import datetime
@@ -26,48 +26,41 @@ from utils.gui_translator import t
 class BatchModeDialog(ttkb.Toplevel):
     """Dialog để xử lý batch nhiều ngày"""
     
-    def __init__(self, parent):
+    def __init__(self, parent, *, vtos=False):
         super().__init__(parent)
-        self.title(t("gui_batch_title"))
-        self.geometry("750x680")
+        self.title("Đối soát nhiều kỳ VTOS" if vtos else t("gui_batch_title"))
+        if not vtos:
+            self.geometry("750x680")
         self.transient(parent)
         self.parent_app = parent
         self.processor = None
+        self.vtos = vtos
+        self.vtos_config_path = None
+        self.batch_running = False
         self.selected_slots = []  # V5.1: Lí DateSlot thay vì date
         self.slot_vars = {}  # {DateSlot: BooleanVar}
+        self.protocol("WM_DELETE_WINDOW", self.close_dialog)
         self.create_widgets()
-        self.scan_files()
+        if vtos:
+            self.wait_visibility()
+            self.grab_set()
+        else:
+            self.scan_files()
     
     def create_widgets(self):
         main_frame = ttkb.Frame(self, padding=15)
         main_frame.pack(expand=True, fill=tk.BOTH)
+        btn_frame = ttkb.Frame(main_frame)
         
-        # Header
-        ttkb.Label(main_frame, text=t("gui_batch_header"), font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
-        ttkb.Label(main_frame, text=t("gui_batch_logic"), font=("Segoe UI", 9)).pack(anchor="w")
-        
-        # Dates frame with scrollable checkboxes
-        dates_frame = ttkb.LabelFrame(main_frame, text=t("gui_batch_dates_found"), padding=10)
-        dates_frame.pack(fill="both", expand=True, pady=10)
-        
-        # Create canvas with scrollbar for checkboxes
-        canvas = tk.Canvas(dates_frame, highlightthickness=0)
-        scrollbar = ttkb.Scrollbar(dates_frame, orient="vertical", command=canvas.yview)
-        self.checkbox_frame = ttkb.Frame(canvas)
-        
-        self.checkbox_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.create_window((0, 0), window=self.checkbox_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        
+        if self.vtos:
+            # Reserve the action row before the content can grow around a long path.
+            btn_frame.pack(side=tk.BOTTOM, fill="x", pady=10)
+            self.create_vtos_input(main_frame)
+        else:
+            self.create_date_input(main_frame)
+
         # Summary
-        self.summary_label = ttkb.Label(main_frame, text="", font=("Segoe UI", 9), bootstyle="info")
+        self.summary_label = ttkb.Label(main_frame, text="", font=("Segoe UI", 9), bootstyle="info", wraplength=685)
         self.summary_label.pack(anchor="w", pady=5)
         
         # Progress
@@ -79,18 +72,68 @@ class BatchModeDialog(ttkb.Toplevel):
         self.status_label = ttkb.Label(main_frame, text=t("gui_batch_ready"), font=("Segoe UI", 10))
         self.status_label.pack(anchor="w")
         
-        # Buttons frame
-        btn_frame = ttkb.Frame(main_frame)
+        if self.vtos:
+            self.browse_btn = ttkb.Button(btn_frame, text="Chọn tệp JSON…", command=self.choose_vtos_config)
+            self.browse_btn.pack(side="left", padx=3)
+            self.run_btn = ttkb.Button(btn_frame, text="Chạy đối soát", command=self.run_vtos_batch,
+                                      state=tk.DISABLED, bootstyle=SUCCESS)
+            self.run_btn.pack(side="left", padx=3)
+            ttkb.Button(btn_frame, text="Đóng", command=self.close_dialog).pack(side="right", padx=3)
+            return
+
         btn_frame.pack(fill="x", pady=10)
-        
-        # RUN button (prominent)
         self.run_btn = ttkb.Button(btn_frame, text="▶ Chạy Xử Lý", command=self.run_batch, width=15, bootstyle=SUCCESS)
         self.run_btn.pack(side="left", padx=3)
         
         # Other buttons
-        ttkb.Button(btn_frame, text="🔄 Quét lại", command=self.scan_files, width=11, bootstyle=INFO).pack(side="left", padx=3)
+        self.browse_btn = ttkb.Button(btn_frame, text="🔄 Quét lại", command=self.scan_files, width=11, bootstyle=INFO)
+        self.browse_btn.pack(side="left", padx=3)
         ttkb.Button(btn_frame, text="☑ Chọn tất cả", command=self.select_all, width=13, bootstyle=SECONDARY).pack(side="left", padx=3)
         ttkb.Button(btn_frame, text="✕ Bỏ chọn", command=self.deselect_all, width=11, bootstyle=(SECONDARY, OUTLINE)).pack(side="left", padx=3)
+
+    def create_date_input(self, master):
+        ttkb.Label(master, text=t("gui_batch_header"), font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
+        ttkb.Label(master, text=t("gui_batch_logic"), font=("Segoe UI", 9)).pack(anchor="w")
+        dates_frame = ttkb.LabelFrame(master, text=t("gui_batch_dates_found"), padding=10)
+        dates_frame.pack(fill="both", expand=True, pady=10)
+        canvas = tk.Canvas(dates_frame, highlightthickness=0)
+        scrollbar = ttkb.Scrollbar(dates_frame, orient="vertical", command=canvas.yview)
+        self.checkbox_frame = ttkb.Frame(canvas)
+        self.checkbox_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self.checkbox_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+    def create_vtos_input(self, master):
+        ttkb.Label(master, text="Chọn tệp JSON (UTF-8) liệt kê các kỳ theo thứ tự thời gian.",
+                   font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 8))
+        ttkb.Label(master, text=("Mỗi kỳ có một thư mục con trực tiếp trong thư mục dữ liệu đầu vào. "
+                                 "Đặt complete_gate_export là true khi danh sách Gate In/Out của kỳ đã đầy đủ. "
+                                 "Mốc tồn cuối của kỳ trước phải bằng mốc tồn đầu của kỳ sau."),
+                   wraplength=685).pack(anchor="w")
+        ttkb.Label(master, text=(f"Thư mục dữ liệu đầu vào\n{config.INPUT_DIR}"), wraplength=685).pack(anchor="w", pady=8)
+        ttkb.Label(master, text=('[{"folder": "Ky-cuoi-tuan", "opening": "2026-11-20 08:00",\n'
+                                 '  "closing": "2026-11-23 08:00", "complete_gate_export": true}]'),
+                   font=("Consolas", 10), wraplength=685).pack(anchor="w", pady=(0, 10))
+
+    def choose_vtos_config(self):
+        chosen = filedialog.askopenfilename(parent=self, title="Chọn danh sách kỳ VTOS", filetypes=[("JSON", "*.json")])
+        if chosen:
+            self.vtos_config_path = Path(chosen)
+            self.summary_label.config(text=str(self.vtos_config_path))
+            self.run_btn.config(state=tk.NORMAL)
+
+    def run_vtos_batch(self):
+        if self.vtos_config_path is None or self.batch_running:
+            return
+        processor = BatchProcessor(config.INPUT_DIR, config.OUTPUT_DIR)
+        config_path = self.vtos_config_path
+        self.start_batch_worker(processor, lambda: processor.run_vtos_batch(config_path))
+
+    def close_dialog(self):
+        if not self.batch_running:
+            self.destroy()
     
     def scan_files(self):
         """Quét files trong data_input và nhóm theo DateSlot (ngày + time slot)"""
@@ -275,6 +318,8 @@ class BatchModeDialog(ttkb.Toplevel):
     
     def run_batch(self):
         """Chạy batch processing"""
+        if self.batch_running:
+            return
         if not self.processor or not self.selected_slots:
             messagebox.showwarning(t("msg_title_warning"), t("gui_batch_no_data"))
             return
@@ -392,10 +437,21 @@ class BatchModeDialog(ttkb.Toplevel):
             if not messagebox.askyesno('Xác nhận chuỗi có khoảng trống',
                     'Mỗi kỳ sau khoảng trống phải có TỒN CŨ độc lập. Xác nhận các khoảng dưới đây?\n' + gaps_text):
                 return
-        # Disable button
-        self.run_btn.config(state=tk.DISABLED)
-        
-        # V5.7: Track processing time
+        processor = self.processor
+        self.start_batch_worker(processor, lambda: processor.run_batch_slots(
+            slots_to_process, confirm_callback=lambda _msg: bool(gap_pairs),
+        ))
+
+    def set_batch_running(self, running):
+        self.batch_running = running
+        state = tk.DISABLED if running else tk.NORMAL
+        self.run_btn.config(state=state)
+        self.browse_btn.config(state=state)
+
+    def start_batch_worker(self, processor, process):
+        self.set_batch_running(True)
+        self.progress_var.set(0)
+        self.status_label.config(text=t("gui_processing"))
         self.batch_start_time = time.time()
         
         def update_status(msg):
@@ -404,13 +460,12 @@ class BatchModeDialog(ttkb.Toplevel):
         def update_progress(val):
             self.after(0, lambda: self.progress_var.set(val))
         
-        self.processor.update_status = update_status
-        self.processor.update_progress = update_progress
+        processor.update_status = update_status
+        processor.update_progress = update_progress
         
-        # V5.1: Run in thread using run_batch_slots
         def run_thread():
             try:
-                results = self.processor.run_batch_slots(slots_to_process, confirm_callback=lambda _msg: bool(gap_pairs))
+                results = process()
                 self.after(0, lambda: self.on_batch_complete(results))
             except Exception as e:
                 self.after(0, lambda msg=str(e): self.on_batch_error(msg))
@@ -418,7 +473,7 @@ class BatchModeDialog(ttkb.Toplevel):
         threading.Thread(target=run_thread, daemon=True).start()
     
     def on_batch_complete(self, results):
-        self.run_btn.config(state=tk.NORMAL)
+        self.set_batch_running(False)
         success = sum(1 for r in results if r.get('success'))
         total = len(results)
         
@@ -433,6 +488,9 @@ class BatchModeDialog(ttkb.Toplevel):
         complete_msg += f"\n\n{t('gui_batch_complete_time', time_str)}"
         review = sum(r.get('data_status') != 'NO_KNOWN_EXCEPTION' for r in results if r.get('success'))
         if success != total or review:
+            failure = next((r for r in results if not r.get('success')), None)
+            if failure and failure.get('error'):
+                complete_msg += f"\n\nLỗi đầu tiên: {failure['error']}"
             messagebox.showwarning('Batch cần xác minh', complete_msg + f"\n{review} kỳ đã xử lý nhưng cần xác minh. Email tự động tắt.")
         else:
             messagebox.showinfo(t("gui_batch_complete"), complete_msg)
@@ -455,5 +513,6 @@ class BatchModeDialog(ttkb.Toplevel):
         return None
     
     def on_batch_error(self, error_msg):
-        self.run_btn.config(state=tk.NORMAL)
+        self.set_batch_running(False)
+        self.status_label.config(text=t("msg_title_error"))
         messagebox.showerror(t("gui_batch_error_title"), f"{t('gui_batch_error_msg')}\n{error_msg}")

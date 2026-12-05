@@ -1,4 +1,5 @@
 {
+  "gui_import_excel": "Import Excel",
   "app_title": "🚢 Container Inventory Report",
   "reload_button": "🔄 Reload Latest Results",
   "no_data_error": "No result data found (latest_results.pkl). Please run python main.py to generate results.",

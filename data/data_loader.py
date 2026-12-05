@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Dict, Optional
 import pandas as pd
 from unidecode import unidecode
-from config import Col, TIME_PRIORITY_COLS
+from config import Col, REQUIRED_COLUMNS_PER_FILE, STOCK_SOURCE_ROLES, TIME_PRIORITY_COLS
 from utils.rc_excel import write_text_excel
 import hashlib
 from openpyxl import load_workbook
@@ -23,6 +23,14 @@ _COMBINED_OUTPUTS = {
     "gate_combined": ("gate_in", "gate_out"),
     "shifting_combined": ("nhap_shifting", "xuat_shifting"),
     "nhapxuat_combined": ("nhap_tau", "xuat_tau"),
+}
+_SYSTEM_HEADERS = {
+    'SourceRow', 'SourceSheetIndex', 'SourceSheet', 'SourceSHA256', 'ContainerRaw',
+    'TransactionTimeField', 'OriginalTransactionTime', Col.SOURCE_FILE, Col.SOURCE_KEY, Col.MOVE_TYPE, Col.TRANSACTION_TIME,
+}
+_HEADER_ERRORS = {
+    "INVALID_HEADER": "tiêu đề trống hoặc trùng; xác minh profile.",
+    "RESERVED_HEADER": "cột nguồn trùng tên metadata hệ thống.",
 }
 
 
@@ -120,16 +128,65 @@ def finalize_source_accounting(source_accounting, frames):
         entry["status"] = "validated"
 
 
-def _input_error(message, reason):
-    return ValidationError(message, {"source_reason": reason})
+def _input_error(message, reason, **details):
+    return ValidationError(message, {"source_reason": reason, **details})
 
 
-def _read_source_workbook(path, sheet_names=None, *, source_entry=None):
-    """Select one data-bearing sheet by default. Multiple tabs require explicit selection.
+def _worksheet_header(row):
+    values = list(row)
+    while values and values[-1] is None:
+        values.pop()
+    headers = [' '.join(str(value).split()) if value is not None else '' for value in values]
+    keys = [_header_key(value) for value in headers]
+    if not headers or any(not key for key in keys) or len(set(keys)) != len(keys):
+        return headers, "INVALID_HEADER"
+    if set(keys) & {_header_key(col) for col in _SYSTEM_HEADERS} or any(
+            key.startswith((_header_key("TimePrecise"), _header_key("OriginalTime:"))) for key in keys):
+        return headers, "RESERVED_HEADER"
+    return headers, None
 
-    A profile may pass several sheet names with identical headers. Never guess whether
-    a second sheet is extra records or a duplicate extract. Inspect real headers before
-    pandas can mangle duplicate labels. Preserve physical row and sheet provenance.
+
+def _has_cells(row):
+    return any(value is not None and str(value).strip() for value in row)
+
+
+def _stock_header_error(sheet, role):
+    headers, reason = _worksheet_header(next(sheet.values, ()))
+    if reason:
+        return reason
+    container_keys = {_header_key("Container"), _header_key(Col.CONTAINER)}
+    container_headers = [col for col in headers if _header_key(col) in container_keys]
+    if len(container_headers) != 1:
+        return "AMBIGUOUS_CONTAINER_HEADER" if container_headers else "MISSING_CONTAINER_HEADER"
+    transformed_headers = (set(headers) - set(container_headers)) | {Col.CONTAINER}
+    if any(not transformed_headers.intersection(group) for group in REQUIRED_COLUMNS_PER_FILE.get(role, [])):
+        return "MISSING_REQUIRED_STOCK_HEADERS"
+    return None
+
+
+def _record_skipped_stock_sheets(source_entry, formulas, selected, reasons):
+    if source_entry is None:
+        return
+    skipped = source_entry["skipped_sheets"] = []
+    for sheet in formulas.worksheets:
+        if sheet.title in selected:
+            continue
+        reason = reasons.get(sheet.title) or "NOT_SELECTED_STOCK_SHEET"
+        ledger = {"sheet": sheet.title, "reason": reason, "rows": [],
+                  "counts": dict.fromkeys(("physical", "blank", "skipped"), 0)}
+        for number, row in enumerate(sheet.iter_rows(min_row=2, values_only=True), 2):
+            if _has_cells(row):
+                _observe_row(ledger, number, "skipped", reason)
+            else:
+                _observe_row(ledger, number, "blank", "BLANK_ROW")
+        skipped.append(ledger)
+
+
+def _read_source_workbook(path, sheet_names=None, *, source_entry=None, file_key=None):
+    """Select a unique inventory schema or one data-bearing movement sheet.
+
+    A low-level profile may explicitly pass several sheets with identical headers.
+    Preserve the physical row and sheet for all input records.
     """
     h = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -140,12 +197,39 @@ def _read_source_workbook(path, sheet_names=None, *, source_entry=None):
         source_entry["sha256"] = fingerprint
     with closing(load_workbook(path, read_only=True, data_only=True)) as book, \
             closing(load_workbook(path, read_only=True, data_only=False)) as formulas:
-        active = []
-        for ws in formulas.worksheets:
-            if any(any(cell is not None and str(cell).strip() for cell in row)
-                   for row in ws.iter_rows(values_only=True)):
-                active.append(ws.title)
-        if sheet_names is None:
+        active = [sheet.title for sheet in formulas.worksheets if any(_has_cells(row) for row in sheet.values)]
+        if file_key in STOCK_SOURCE_ROLES:
+            reasons = {
+                name: _stock_header_error(book[name], file_key) if name in active else "EMPTY_SHEET"
+                for name in book.sheetnames
+            }
+            candidates = [name for name, reason in reasons.items() if reason is None]
+            if sheet_names is None and len(candidates) > 1:
+                raise _input_error(
+                    f"{path.name}: có nhiều sheet tồn phù hợp {candidates}. "
+                    f"Chọn một sheet bằng --{file_key.replace('_', '-')}-sheet.",
+                    "AMBIGUOUS_STOCK_SHEET", role=file_key, candidates=candidates, file=path.name,
+                )
+            if sheet_names is not None and (
+                    not sheet_names or len(set(sheet_names)) != len(sheet_names)
+                    or not set(sheet_names).issubset(candidates)):
+                raise _input_error(
+                    f"{path.name}: lựa chọn sheet tồn không hợp lệ {sheet_names}. "
+                    f"Các sheet phù hợp: {candidates}.",
+                    "INVALID_SHEET_SELECTION", role=file_key, candidates=candidates, file=path.name,
+                )
+            if not candidates:
+                _record_skipped_stock_sheets(source_entry, formulas, [], reasons)
+                if len(active) == 1 and reasons[active[0]] in _HEADER_ERRORS:
+                    reason = reasons[active[0]]
+                    raise _input_error(f"{path.name}/{active[0]}: {_HEADER_ERRORS[reason]}", reason)
+                raise _input_error(
+                    f"{path.name}: không có sheet tồn phù hợp. Kiểm tra tiêu đề: {reasons}.",
+                    "NO_STOCK_SHEET", role=file_key,
+                )
+            sheet_names = candidates if sheet_names is None else sheet_names
+            _record_skipped_stock_sheets(source_entry, formulas, sheet_names, reasons)
+        elif sheet_names is None:
             if len(active) != 1:
                 raise _input_error(f'{path.name}: cần chọn sheet dữ liệu rõ ràng: {active}', "AMBIGUOUS_OR_NO_SHEET")
             sheet_names = active
@@ -164,18 +248,9 @@ def _read_source_workbook(path, sheet_names=None, *, source_entry=None):
                 source_entry["sheets"].append(ledger)
             ws = book[name]
             rows = ws.iter_rows()
-            first = next(rows, ())
-            values = [cell.value for cell in first]
-            while values and values[-1] is None:
-                values.pop()
-            headers = [' '.join(str(v).split()) if v is not None else '' for v in values]
-            keys = [_header_key(v) for v in headers]
-            if not headers or any(not k for k in keys) or len(set(keys)) != len(keys):
-                raise _input_error(f'{path.name}/{name}: tiêu đề trống hoặc trùng; xác minh profile.', "INVALID_HEADER")
-            reserved = {'SourceRow','SourceSheetIndex','SourceSheet','SourceSHA256','ContainerRaw','TransactionTimeField',Col.SOURCE_FILE,Col.SOURCE_KEY,Col.MOVE_TYPE,Col.TRANSACTION_TIME}
-            metadata_keys = {_header_key(c) for c in reserved}
-            if set(keys) & metadata_keys or any(c.startswith(_header_key("TimePrecise")) for c in keys):
-                raise _input_error(f'{path.name}/{name}: cột nguồn trùng tên metadata hệ thống.', "RESERVED_HEADER")
+            headers, header_error = _worksheet_header(cell.value for cell in next(rows, ()))
+            if header_error:
+                raise _input_error(f"{path.name}/{name}: {_HEADER_ERRORS[header_error]}", header_error)
             if previous_header is not None and headers != previous_header:
                 raise _input_error(f'{path.name}: các sheet được chọn có schema khác nhau.', "INCONSISTENT_SHEET_HEADERS")
             previous_header = headers
@@ -186,7 +261,7 @@ def _read_source_workbook(path, sheet_names=None, *, source_entry=None):
                     if ledger is not None:
                         _observe_row(ledger, row_number, "rejected", "MISSING_FORMULA_CACHE")
                     raise _input_error(f'{path.name}/{name}:{row_number}: công thức thiếu cached value.', "MISSING_FORMULA_CACHE")
-                if not any(v is not None and str(v).strip() for v in vals):
+                if not _has_cells(vals):
                     if ledger is not None:
                         _observe_row(ledger, row_number, "blank", "BLANK_ROW")
                     continue
@@ -219,7 +294,8 @@ def _read_source_workbook(path, sheet_names=None, *, source_entry=None):
 
 def load_and_transform_one_file(file_path: Path, file_name: str, file_key: str,
                                 cleaned_files_dir: Path, max_retries: int = 3,
-                                sheet_names=None, *, source_accounting=None) -> pd.DataFrame:
+                                sheet_names=None, *, source_accounting=None,
+                                manual_vtos=False, legacy_meridiem=False) -> pd.DataFrame:
     entry = source_accounting.setdefault(file_key, _source_entry(file_name)) if source_accounting is not None else None
     if file_path.suffix.lower() not in {".xlsx", ".xlsm"}:
         raise DataLoadError(
@@ -231,7 +307,7 @@ def load_and_transform_one_file(file_path: Path, file_name: str, file_key: str,
         if entry is not None:
             entry.update(_source_entry(file_name))
         try:
-            df = _read_source_workbook(file_path, sheet_names, source_entry=entry)
+            df = _read_source_workbook(file_path, sheet_names, source_entry=entry, file_key=file_key)
             break
         except ValidationError:
             raise
@@ -285,23 +361,28 @@ def load_and_transform_one_file(file_path: Path, file_name: str, file_key: str,
     for col in (Col.PHUONG_AN, Col.VAO_RA):
         if col in df:
             df[col] = normalize_vietnamese_text(df[col])
-    df = standardize_datetime_columns(df)
+    df = standardize_datetime_columns(
+        df, preserve_original=manual_vtos,
+        legacy_meridiem=legacy_meridiem and file_key in {"nhap_tau", "xuat_tau", "nhap_shifting", "xuat_shifting"},
+    )
     if file_key.endswith('_combined'):
         df[Col.MOVE_TYPE] = 'UNKNOWN'
     else:
         df = apply_business_rules(df)
-    df = assign_transaction_time(df)
+    df = assign_transaction_time(df, legacy_meridiem=legacy_meridiem, preserve_original=manual_vtos)
     # Avoid categorical ordering affecting tie-breaks and cross-file source changes.
     write_text_excel(df, cleaned_files_dir / f'cleaned_{file_key}.xlsx')
     return df
 
 
 def load_all_data(files_config: Dict[str, str], input_dir: Path, report_folder: Path,
-                  *, source_accounting=None) -> Dict[str, pd.DataFrame]:
+                  *, source_accounting=None, stock_sheets=None,
+                  manual_vtos=False, legacy_meridiem=False) -> Dict[str, pd.DataFrame]:
     cleaned = report_folder / '0a_Cleaned_Files'
     cleaned.mkdir(parents=True, exist_ok=True)
     result = {}
     seen = set()
+    stock_sheets = stock_sheets or {}
     initialize_source_accounting(source_accounting, files_config)
     for key, value in files_config.items():
         if key in ('duplicate_warnings', 'conflict_warnings'):
@@ -319,8 +400,10 @@ def load_all_data(files_config: Dict[str, str], input_dir: Path, report_folder: 
             if path in seen:
                 raise _input_error(f'File {value} được gán nhiều vai trò.', "DUPLICATE_SOURCE_ROLE")
             seen.add(path)
+            selected_sheet = [stock_sheets[key]] if key in stock_sheets else None
             result[key] = load_and_transform_one_file(
-                path, str(value), key, cleaned, source_accounting=source_accounting,
+                path, str(value), key, cleaned, sheet_names=selected_sheet, source_accounting=source_accounting,
+                manual_vtos=manual_vtos, legacy_meridiem=legacy_meridiem,
             )
         except (DataLoadError, ValidationError) as error:
             if source_accounting is not None:
@@ -328,7 +411,10 @@ def load_all_data(files_config: Dict[str, str], input_dir: Path, report_folder: 
                     status="error", error=error.details.get("source_reason", "INVALID_SOURCE"),
                 )
             raise
-    return _split_combined_files(result, cleaned, source_accounting=source_accounting)
+    return _split_combined_files(
+        result, cleaned, source_accounting=source_accounting, manual_vtos=manual_vtos,
+        legacy_meridiem=legacy_meridiem,
+    )
 
 
 def _header_key(value):
@@ -360,7 +446,8 @@ def _find_phuong_an_column(df: pd.DataFrame, direction: str) -> Optional[str]:
 
 
 def _split_combined_files(file_dfs: Dict[str, pd.DataFrame], cleaned_files_dir: Path,
-                          *, source_accounting=None) -> Dict[str, pd.DataFrame]:
+                            *, source_accounting=None, manual_vtos=False,
+                            legacy_meridiem=False) -> Dict[str, pd.DataFrame]:
     def reject(key, frame, reason, message):
         if source_accounting is not None:
             source_accounting[key].update(status="error", error=reason)
@@ -401,7 +488,9 @@ def _split_combined_files(file_dfs: Dict[str, pd.DataFrame], cleaned_files_dir: 
         for new_key, mask in ((in_key, inbound), (out_key, outbound)):
             part = df.loc[mask].copy()
             part[Col.SOURCE_KEY] = new_key
-            part = assign_transaction_time(apply_business_rules(part))
+            part = assign_transaction_time(
+                apply_business_rules(part), legacy_meridiem=legacy_meridiem, preserve_original=manual_vtos,
+            )
             write_text_excel(part, cleaned_files_dir / f'cleaned_{new_key}.xlsx')
             file_dfs[new_key] = part
         del file_dfs[key]

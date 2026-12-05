@@ -2,11 +2,17 @@
 import pandas as pd
 from pathlib import Path
 import logging
+from dataclasses import replace
 from itertools import zip_longest
 from typing import Dict, Any, Optional
 from config import Col
 from reports.movement_summary import create_vosco_movement_summary, generate_full_movement_report
 from utils.rc_excel import excel_cell_token
+
+def _column_width(series, heading):
+    longest = series.astype("string").str.len().max()
+    return min(max(len(str(heading)), int(longest) if pd.notna(longest) else 0) + 2, 50)
+
 
 def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str) -> None:
     """
@@ -37,11 +43,7 @@ def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str
             
             # Auto-adjust column widths
             for i, col in enumerate(df.columns):
-                max_len = max(
-                    df[col].astype(str).apply(len).max(),
-                    len(str(col))
-                ) + 2
-                worksheet.set_column(i, i, min(max_len, 50))
+                worksheet.set_column(i, i, _column_width(df.iloc[:, i], col))
             
             # Freeze top row
             worksheet.freeze_panes(1, 0)
@@ -74,11 +76,7 @@ def _auto_format_excel(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str
             
             # Auto-adjust column widths
             for i, col in enumerate(df.columns, 1):
-                max_len = max(
-                    df[col].astype(str).apply(len).max(),
-                    len(str(col))
-                ) + 2
-                worksheet.column_dimensions[get_column_letter(i)].width = min(max_len, 50)
+                worksheet.column_dimensions[get_column_letter(i)].width = _column_width(df.iloc[:, i - 1], col)
             
             # Freeze top row
             worksheet.freeze_panes = 'A2'
@@ -129,8 +127,21 @@ def _write_sheet(writer: pd.ExcelWriter, df: pd.DataFrame, sheet_name: str, incl
     _auto_format_excel(writer, df_to_write if not include_index else df_to_write.reset_index(), sheet_name_clean)
 
 
-def _carrier_stock_sheets(carrier):
+def _carrier_stock_sheets(carrier, report=None):
     opening, closing = carrier.opening, carrier.closing
+    if report is not None:
+        window = report["window"]
+        moves = carrier.gate_movements
+        directions = moves.get(Col.MOVE_TYPE, pd.Series(dtype="string"))
+        return {
+            "Tong_Hop": pd.DataFrame({
+                "Hạng mục": ["Tồn chốt", "Vào", "Ra", "Từ", "Đến", "Mốc tồn", "Nguồn tồn", "Loại nguồn tồn"],
+                "Số lượng": [len(closing), int(directions.eq("IN").sum()), int(directions.eq("OUT").sum()),
+                             *window, report["stock_as_of"], report["stock_source"]["file"], "Tồn chốt B14"],
+            }),
+            "Ton_Moi": closing,
+            "Bien_Dong": moves.assign(Loai_BD=directions.map({"IN": "VÀO", "OUT": "RA"})),
+        }
     leaving, arriving = carrier.stock_changes()
     summary = pd.DataFrame({
         'Hạng mục': ['Tồn Cũ', 'Tồn Mới', 'VÀO (Mới)', 'RA (Rời)', 'Biến Động'],
@@ -153,9 +164,38 @@ def _carrier_stock_sheets(carrier):
     return sheets
 
 
+def _vtos_vosco_coc_summary(scope, assessed, inventory_opening):
+    report, carrier = assessed.get("Vosco", (None, None))
+    if carrier is None:
+        summary = create_vosco_movement_summary({}, scope=replace(scope, carriers={}))
+        reason = ", ".join(report["reasons"]) if report else "Chưa có cấu hình VOSCO"
+        summary.loc[1:, summary.columns[1:]] = None
+        summary.loc[0, "Hạng mục"] = f"Báo cáo VOSCO chưa đủ căn cứ: {reason}"
+        return summary
+
+    start, end = report["window"]
+    frames = {key: carrier.source_frames[key] for key in ("gate_in", "gate_out", "ton_moi")}
+    opening_matches = inventory_opening.isoformat() == start
+    if opening_matches:
+        frames["ton_cu"] = carrier.opening
+    scoped_vosco = replace(carrier, source_frames=frames)
+    summary = create_vosco_movement_summary({}, scope=replace(scope, carriers={"Vosco": scoped_vosco}))
+    unavailable = {"NHAP TAU (Discharge)": "Chưa xác minh nguồn tàu theo khung hãng",
+                   "XUAT TAU (Loading)": "Chưa xác minh nguồn tàu theo khung hãng"}
+    if not opening_matches:
+        unavailable["TON CU (Dau ky)"] = "Thiếu tồn tại mốc đầu khung hãng"
+    for label, note in unavailable.items():
+        rows = summary["Hạng mục"].eq(label)
+        summary.loc[rows, summary.columns[1:]] = None
+        summary.loc[rows, "Hạng mục"] = f"{label} - {note}"
+    summary.loc[0, "Hạng mục"] += f" · GATE {start} đến {end} · Tồn chốt {report['stock_as_of']}"
+    return summary
+
+
 def _write_carrier_reports(folder, results, raw_data):
     from reports.email_template_exporter import prepare_carrier_email_workbooks, write_template_workbook
     from reports.operator_analyzer import analyze_by_operator
+    from reports.carrier_scope import gate_audit_rows, VERIFIED_GATE_SHEET
 
     try:
         analysis = results.get('operator_analysis_result', {})
@@ -167,17 +207,53 @@ def _write_carrier_reports(folder, results, raw_data):
         scope = analysis['carrier_scope']
         results['carrier_exceptions'] = scope.exceptions
         summary = _add_total_row(analysis['summary'].reset_index())
-        internal = {'Tong_Hop': summary}
+        internal = {'Tong_Hop': summary, VERIFIED_GATE_SHEET: gate_audit_rows(scope)}
         if not scope.exceptions.empty:
             internal['Hang_Can_Xac_Minh'] = scope.exceptions
         expected = {'6_Ton_Theo_Hang/0_TONG_HOP_TAT_CA.xlsx': internal}
+        attachment_metadata = {}
         date_str = folder.name.removeprefix('Report_').split('_')[0]
-        for carrier in scope.carriers.values():
-            if not carrier.opening.empty or not carrier.closing.empty:
-                expected[f'6_Ton_Theo_Hang/{carrier.profile.stock_filename}'] = _carrier_stock_sheets(carrier)
-            for filename, sheets in prepare_carrier_email_workbooks(carrier, date_str).items():
-                expected[f'7_Email_Templates/{filename}'] = sheets
+        context = results.get("carrier_report_context")
+        if context is None:
+            reports = ((None, carrier) for carrier in scope.carriers.values())
+        else:
+            from reports.carrier_scope import assess_carrier_reports
+            for sheet, key in (("Ton_Dau_VTOS", "ton_cu"), ("Ton_Cuoi_VTOS", "ton_moi")):
+                stock = raw_data.get(key)
+                if stock is not None:
+                    internal[sheet] = stock
+            assessed = assess_carrier_reports(scope, raw_data, context)
+            results["carrier_reports"] = {name: report for name, (report, _) in assessed.items()}
+            results["vosco_coc_summary"] = _vtos_vosco_coc_summary(scope, assessed, context["opening"])
+            internal["Pham_Vi_Hang"] = pd.DataFrame([
+                {
+                    "Hãng": name, "Trạng thái": report["status"],
+                    "Từ": (report["window"] or ["", ""])[0], "Đến": (report["window"] or ["", ""])[1],
+                    "Mốc tồn": report["stock_as_of"], "Lý do": ", ".join(report["reasons"]),
+                    "Khoảng còn thiếu": ", ".join(" đến ".join(pair) for pair in report["missing_intervals"]),
+                }
+                for name, (report, _) in assessed.items()
+            ])
+            boundary = [{"Hãng cần xác minh": name, **row} for name, (report, _) in assessed.items()
+                        for row in report.get("boundary_rows", [])]
+            if boundary:
+                internal["Bien_Gio_Can_Xac_Minh"] = pd.DataFrame(boundary)
+            reports = assessed.values()
+        for report, carrier in reports:
+            if carrier is None:
+                continue
+            if report is not None or not carrier.opening.empty or not carrier.closing.empty:
+                expected[f'6_Ton_Theo_Hang/{carrier.profile.stock_filename}'] = _carrier_stock_sheets(carrier, report)
+            if report is None:
+                continue
+            for filename, sheets in prepare_carrier_email_workbooks(
+                    carrier, date_str, confirmed_window=report is not None).items():
+                relative = f'7_Email_Templates/{filename}'
+                expected[relative] = sheets
+                if report is not None:
+                    attachment_metadata[relative] = report
         results['carrier_report_expected'] = expected
+        results['carrier_attachment_metadata'] = attachment_metadata
 
         (folder / '6_Ton_Theo_Hang').mkdir(exist_ok=True)
         (folder / '7_Email_Templates').mkdir(exist_ok=True)
@@ -185,7 +261,7 @@ def _write_carrier_reports(folder, results, raw_data):
             path = folder / name
             try:
                 if path.parent.name == '7_Email_Templates':
-                    write_template_workbook(path, sheets)
+                    write_template_workbook(path, sheets, carrier_report=attachment_metadata.get(name))
                 else:
                     with pd.ExcelWriter(path, engine='xlsxwriter', engine_kwargs={'options': {
                         'strings_to_formulas': False, 'strings_to_urls': False
@@ -223,6 +299,12 @@ def inspect_carrier_reports(folder, results):
         try:
             book = load_workbook(folder / name, read_only=True, data_only=False)
             try:
+                report = results.get("carrier_attachment_metadata", {}).get(name)
+                if report is not None:
+                    from reports.email_template_exporter import carrier_workbook_metadata
+                    actual_properties = {prop.name: prop.value for prop in book.custom_doc_props}
+                    if actual_properties != carrier_workbook_metadata(report):
+                        errors.append(f'{name}: carrier attachment metadata differs from computed result')
                 if list(book.sheetnames) != list(sheets):
                     errors.append(f'{name}: carrier sheets differ from computed result')
                     continue
@@ -443,6 +525,25 @@ def create_reports(all_results: Dict[str, Any]) -> None:
     try:
         with pd.ExcelWriter(ton_chuan_path, engine='xlsxwriter', engine_kwargs={'options': {'strings_to_formulas': False, 'strings_to_urls': False}}) as writer:
             _write_sheet(writer, main_results.get('ton_chuan'), "Ton_Chuan")
+            if "vtos_replayed_stock" in main_results:
+                from core.vtos_period import REPLAY_SHEET
+                _write_sheet(writer, main_results["vtos_replayed_stock"], REPLAY_SHEET)
+                _write_sheet(writer, main_results["vtos_attribute_differences"], "Lech_Thuoc_Tinh")
+                _write_sheet(writer, main_results["vtos_gate_warnings"], "Gate_Lech_Gio")
+                manual = main_results.get("manual_reconciliation")
+                if manual is not None:
+                    _write_sheet(writer, main_results["manual_b11"], "Ton_B11")
+                    _write_sheet(writer, manual["cases"], "B14_Cases")
+                    _write_sheet(writer, manual["evidence"], "B14_Evidence")
+                    _write_sheet(writer, manual["working_stock"], "Ton_Dang_Xu_Ly")
+                    if manual["approved_stock"] is not None:
+                        _write_sheet(writer, manual["approved_stock"], "Ton_Da_Chot")
+                    if not manual["period_exceptions"].empty:
+                        _write_sheet(writer, manual["period_exceptions"], "Ngoai_Ky_Cho_Xu_Ly")
+                    if not manual["sequence_exceptions"].empty:
+                        _write_sheet(writer, manual["sequence_exceptions"], "Trinh_Tu_Cho_Xu_Ly")
+                if "vtos_handover_differences" in main_results:
+                    _write_sheet(writer, main_results["vtos_handover_differences"], "Lech_Ban_Giao")
     except Exception as e:
         logging.error(f"Lỗi khi tạo TON_BAI_CHUAN: {e}")
         all_results["report_errors"].append(f"TON_BAI_CHUAN: {e}")
@@ -573,7 +674,9 @@ def create_reports(all_results: Dict[str, Any]) -> None:
 
             if carrier_scope is None:
                 raise ValueError('Thiếu dữ liệu dùng chung cho báo cáo hãng.')
-            df_vosco = create_vosco_movement_summary(raw_data, scope=carrier_scope)
+            df_vosco = all_results.pop("vosco_coc_summary", None)
+            if df_vosco is None:
+                df_vosco = create_vosco_movement_summary(raw_data, scope=carrier_scope)
             _write_sheet(writer, df_vosco, "Vosco_COC_Only", add_total=False)
             all_results['carrier_report_expected'][movement_path.name] = {
                 'Tong_Hop_Bien_Dong': df_movement,

@@ -119,10 +119,9 @@ class TestEndToEndReconciliation:
                 parallel=False  # Sequential for test stability
             )
             
-            assert set(results) == {'VIMC Lines', 'Vinafco'}
+            assert set(results) == {'VIMC Lines'}
             for carrier, movements, stock in [
                 ('VIMC Lines', [], ['CONT001', 'CONT003']),
-                ('Vinafco', ['CONT004', 'CONT002'], ['CONT004']),
             ]:
                 stock_path = results[carrier]['ton_bai']
                 assert stock_path.name == f'TON BAI - {carrier} - N12.1.2026.xlsx'

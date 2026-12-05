@@ -7,9 +7,10 @@ V5.0 - Multi-language support
 
 import json
 import configparser
-from pathlib import Path
 from typing import Dict, Callable, List
 import tkinter as tk
+
+from config import GUI_SETTINGS_FILE, LOCALES_DIR
 
 
 class GUITranslator:
@@ -28,7 +29,7 @@ class GUITranslator:
             return
         self._initialized = True
         
-        self.locales_dir = Path("locales")
+        self.locales_dir = LOCALES_DIR
         self.translations: Dict[str, Dict[str, str]] = {}
         self.language = "vi"
         self._callbacks: List[Callable] = []
@@ -50,7 +51,7 @@ class GUITranslator:
         """Load language setting from config file."""
         try:
             config = configparser.ConfigParser()
-            settings_file = Path("gui_settings.ini")
+            settings_file = GUI_SETTINGS_FILE
             if settings_file.exists():
                 config.read(settings_file)
                 saved_lang = config.get('Appearance', 'language', fallback='vi')

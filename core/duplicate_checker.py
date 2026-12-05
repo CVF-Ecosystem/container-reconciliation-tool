@@ -172,8 +172,13 @@ def check_th4_gateout_but_still_in_inventory(file_dfs: Dict[str, pd.DataFrame]) 
     latest = latest_movement_rows(_dated_events(file_dfs))
     if latest.empty or closing.empty or Col.CONTAINER not in closing:
         return pd.DataFrame()
+    # TH4 requires a blank physical yard-exit field; missing column is unknown.
+    if Col.CONT_RA_BAI not in latest:
+        return pd.DataFrame()
+    yard_exit = latest[Col.CONT_RA_BAI]
+    blank_exit = yard_exit.isna() | yard_exit.astype(str).str.strip().eq("")
     flagged = latest.loc[
-        latest[Col.SOURCE_KEY].eq("gate_out") & latest[Col.CONTAINER].isin(closing[Col.CONTAINER])
+        latest[Col.SOURCE_KEY].eq("gate_out") & latest[Col.CONTAINER].isin(closing[Col.CONTAINER]) & blank_exit
     ].copy()
     if not flagged.empty:
         flagged["LoaiBatThuong"] = "TH4 - Gate Out XONG nhưng VẪN TỒN BÃI (Cần kiểm tra)"

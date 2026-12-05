@@ -219,21 +219,46 @@ def load_results(
         logging.error(f"Lỗi không xác định khi tải kết quả: {e}")
         return None
 
-def find_input_files_from_dir(input_dir: Path, *, require_current_stock: bool = True) -> Dict[str, str]:
-    from core.batch_processor import identify_file_type, is_source_workbook
+def find_input_files_from_dir(input_dir: Path, *, require_current_stock: bool = True,
+                              stock_files: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    from core.batch_processor import identify_file_type, is_checked_stock_reference, is_source_workbook
     if not input_dir.is_dir():
         raise DataLoadError(f"Thư mục đầu vào không tồn tại: {input_dir}")
-    found = {}
+    stock_files = stock_files or {}
+    unknown_roles = stock_files.keys() - set(config.STOCK_SOURCE_ROLES)
+    if unknown_roles:
+        raise ValidationError(f"Vai trò file tồn không hợp lệ: {', '.join(sorted(unknown_roles))}.")
+    root = input_dir.resolve()
+    candidates = {}
     for path in sorted(input_dir.iterdir(), key=lambda item: item.name.casefold()):
+        if path.is_file() and is_checked_stock_reference(path.name):
+            logging.info("Giữ riêng bản tồn đã kiểm tra: %s", path.name)
+            continue
         if not path.is_file() or not is_source_workbook(path.name):
             continue
         key = identify_file_type(path.name)
         if not key:
             logging.warning("Không nhận diện file: %s", path.name)
             continue
-        if key in found:
-            raise ValidationError(f"Trùng nguồn {key}: {found[key]} / {path.name}.")
-        found[key] = path.name
+        candidates.setdefault(key, []).append(path.name)
+    for role, filename in stock_files.items():
+        resolved = (root / filename).resolve()
+        if (filename not in candidates.get(role, []) or not resolved.is_relative_to(root)
+                or is_checked_stock_reference(resolved.name)):
+            raise ValidationError(
+                f"{role}: không thể dùng file tồn '{filename}'. Các file phù hợp: {candidates.get(role, [])}.",
+                {"source_reason": "INVALID_STOCK_FILE_SELECTION", "role": role},
+            )
+    found = {}
+    for role, names in candidates.items():
+        if role in stock_files:
+            found[role] = stock_files[role]
+        elif len(names) == 1:
+            found[role] = names[0]
+        else:
+            details = {"source_reason": "AMBIGUOUS_SOURCE_ROLE", "role": role, "candidates": names}
+            flag = f" --{role.replace('_', '-')}-file" if role in config.STOCK_SOURCE_ROLES else ""
+            raise ValidationError(f"Trùng nguồn {role}: {', '.join(names)}. Chọn một file{flag}.", details)
     if require_current_stock and any(key not in found for key in config.REQUIRED_FILES):
         raise DataLoadError("Thiếu file TỒN MỚI.")
     return found
@@ -298,6 +323,8 @@ def create_summary_dataframe(main_results: Dict, simple_results: Dict, inventory
         ('Ton bai chua co du lieu nguon', chenh_lech_duong),
         ('TONG TON BAI', get_len('ton_moi')),
     ]
+    if 'ton_phat_lai' in main_counts:
+        data_rows.append(('Tong ton phat lai VTOS', main_counts['ton_phat_lai']))
     
     future_moves = main_counts.get('future_moves', 0)
     suspicious_dates = main_counts.get('suspicious_dates', 0)
@@ -321,18 +348,29 @@ def create_summary_dataframe(main_results: Dict, simple_results: Dict, inventory
 # <<< NÂNG CẤP: Thêm các hàm callback để giao tiếp với GUI >>>
 def run_full_reconciliation_process(input_dir: Path, output_dir: Path,
         update_status=None, update_progress=None, confirm_missing_ton_cu=None,
-        period_date=None, time_slot=None) -> Path:
+        period_date=None, time_slot=None, *, stock_files=None, stock_sheets=None, vtos_period=None,
+        vtos_gate_window=None, vtos_gate_source=None, manual_decisions_path=None) -> Path:
     from core.pipeline import PipelineContext, ReconciliationPipeline
     from core.rc_integrity import period_for_slot
     period = {}
-    if period_date is not None:
+    if vtos_period is None and any(value is not None for value in (vtos_gate_window, vtos_gate_source, manual_decisions_path)):
+        raise ValidationError("Khai báo nguồn GATE hoặc quyết định B14 cần một kỳ VTOS.")
+    if vtos_period is not None:
+        if (period_date is not None and period_date != vtos_period.closing.date()
+                or time_slot is not None and time_slot != vtos_period.slot):
+            raise ValidationError("Ngày/ca đã chọn không khớp mốc tồn cuối VTOS.")
+        period = dict(run_time=vtos_period.closing, period_start=vtos_period.opening,
+                      period_end=vtos_period.closing, time_slot=vtos_period.slot, vtos_period=vtos_period)
+    elif period_date is not None:
         start, end = period_for_slot(period_date, time_slot)
         period = dict(run_time=end, period_start=start, period_end=end, time_slot=time_slot)
     elif time_slot is not None:
         raise ValidationError('Cần ngày đối soát khi chọn ca.')
     ctx = PipelineContext(input_dir=input_dir, output_dir=output_dir,
         update_status=update_status, update_progress=update_progress,
-        confirm_missing_ton_cu=confirm_missing_ton_cu, **period)
+          confirm_missing_ton_cu=confirm_missing_ton_cu,
+          stock_files=stock_files or {}, stock_sheets=stock_sheets or {}, vtos_gate_window=vtos_gate_window,
+          vtos_gate_source=vtos_gate_source, manual_decisions_path=manual_decisions_path, **period)
     result = ReconciliationPipeline().run(ctx)
     if result.report_folder is None:
         raise ReconciliationError("Pipeline completed without report folder")

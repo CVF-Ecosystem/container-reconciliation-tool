@@ -87,11 +87,11 @@ def test_proven_transfer_preserves_gate_direction_and_source_rows():
 
 def test_registered_carrier_export_is_scoped_and_spreadsheet_text_is_literal(tmp_path, monkeypatch):
     import config
-    monkeypatch.setitem(config.OPERATOR_MAPPING, 'Fictional Line', ['FLX'])
+    monkeypatch.setitem(config.OPERATOR_MAPPING, 'Vosco', ['FLX'])
     rows = pd.DataFrame([stock('=1+1', 'flx', 'E', '22G1', '+A01'),
                          stock('OTHER', 'VMC', 'F', '45G1', 'B02')])
-    path = export_ton_bai_for_operator(rows, 'Fictional Line', 'N01.01.2026', tmp_path)
-    assert path.name == 'TON BAI - Fictional Line - N01.01.2026.xlsx'
+    path = export_ton_bai_for_operator(rows, 'Vosco', 'N01.01.2026', tmp_path)
+    assert path.name == 'TON BAI - Vosco - N01.01.2026.xlsx'
     workbook = load_workbook(path, data_only=False)
     try:
         assert workbook.sheetnames == ['TON BAI']
@@ -111,8 +111,8 @@ def test_four_gate_events_with_zero_net_change_are_in_owner_workbooks(tmp_path, 
     import config
     from reports.report_generator import _write_carrier_reports
 
-    monkeypatch.setitem(config.OPERATOR_MAPPING, 'Alpha Test', ['AAA'])
-    monkeypatch.setitem(config.OPERATOR_MAPPING, 'Beta Test', ['BBB'])
+    monkeypatch.setitem(config.OPERATOR_MAPPING, 'Vosco', ['AAA'])
+    monkeypatch.setitem(config.OPERATOR_MAPPING, 'VIMC', ['BBB'])
     out_a = event('ROUNDTRIP', 'AAA', 'gate_out', '2026-01-01 08:00', 11)
     in_b = event('ROUNDTRIP', 'BBB', 'gate_in', '2026-01-01 09:00', 21)
     out_b = event('ROUNDTRIP', 'BBB', 'gate_out', '2026-01-01 10:00', 12)
@@ -128,13 +128,10 @@ def test_four_gate_events_with_zero_net_change_are_in_owner_workbooks(tmp_path, 
     _write_carrier_reports(folder, results, raw)
     assert results['report_errors'] == []
     assert results['carrier_exceptions'].empty
-    for carrier, expected in [('Alpha Test', ['A-OUT', 'A-IN']), ('Beta Test', ['B-IN', 'B-OUT'])]:
-        path = folder / '7_Email_Templates' / f'BIEN DONG - {carrier} - 20260101.xlsx'
-        with pd.ExcelFile(path) as workbook:
-            assert workbook.sheet_names == ['BIEN DONG']
-        df = pd.read_excel(path, sheet_name='BIEN DONG')
-        assert df['Số Container'].tolist() == ['ROUNDTRIP', 'ROUNDTRIP']
-        assert df['Số lệnh'].tolist() == expected
+    assert not list((folder / '7_Email_Templates').glob('*.xlsx'))
+    from reports.carrier_scope import VERIFIED_GATE_SHEET
+    audit = pd.read_excel(folder / '6_Ton_Theo_Hang' / '0_TONG_HOP_TAT_CA.xlsx', sheet_name=VERIFIED_GATE_SHEET)
+    assert sorted(audit[Col.JOB_ORDER]) == ['A-IN', 'A-OUT', 'B-IN', 'B-OUT']
 
 
 @pytest.mark.parametrize('long_path', [False, True])
@@ -155,8 +152,8 @@ def test_gui_fourth_carrier_export_rejects_stale_and_tampered_workbook(tmp_path,
     report_io_path(carrier_dir).mkdir(parents=True)
     run_id = 'a' * 32
     report_io_path(output / '.rc2_state' / run_id).mkdir(parents=True)
-    registry = CarrierRegistry({'Fictional Line': ['FLX']})
-    profile = registry.profiles['Fictional Line']
+    registry = CarrierRegistry({'Vosco': ['FLX']})
+    profile = registry.profiles['Vosco']
     source = carrier_dir / profile.stock_filename
     rows = pd.DataFrame([stock('=SAFE', 'FLX', 'E', '22G1', 'D04')])
     with pd.ExcelWriter(report_io_path(source), engine='xlsxwriter', engine_kwargs={
@@ -167,6 +164,8 @@ def test_gui_fourth_carrier_export_rejects_stale_and_tampered_workbook(tmp_path,
     manifest = {'status': 'SUCCESS', 'run_id': run_id, 'time_slot': None,
                 'period_start': '2025-12-31T08:00:00', 'period_end': '2026-01-01T08:00:00',
                 'reports': {f'6_Ton_Theo_Hang/{profile.stock_filename}': digest}}
+    manifest['carrier_reports'] = {'Vosco': {'status': 'COMPLETE', 'stock_basis': 'B14_APPROVED',
+                                         'approval_digest': 'a' * 64, 'window': [manifest['period_start'], manifest['period_end']]}}
     report_io_path(report / 'run_manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
     report_io_path(output / POINTER).write_text(json.dumps({'run_id': run_id, 'report_folder': str(report)}), encoding='utf-8')
     monkeypatch.setattr(config, 'OUTPUT_DIR', output)
@@ -176,10 +175,10 @@ def test_gui_fourth_carrier_export_rejects_stale_and_tampered_workbook(tmp_path,
     monkeypatch.setattr(export_dialog.messagebox, 'showerror', lambda *a, **k: errors.append(a))
     monkeypatch.setattr(export_dialog.messagebox, 'showwarning', lambda *a, **k: warnings.append(a))
     value = lambda initial: SimpleNamespace(get=lambda: initial)
-    dialog = SimpleNamespace(carriers=registry, hang_var=value('Fictional Line'),
+    dialog = SimpleNamespace(carriers=registry, hang_var=value('Vosco'),
                              ca_var=value('full'), date_var=value('01-01-2026'))
     export_dialog.HangTauExportDialog.export_report(dialog)
-    exported = output / 'Export_Theo_Hang' / 'Fictional_Line_2026-01-01_Ca_Ngay.xlsx'
+    exported = output / 'Export_Theo_Hang' / 'Vosco_2026-01-01_Ca_Ngay.xlsx'
     assert not errors and not warnings
     wb = load_workbook(report_io_path(exported), data_only=False)
     try:

@@ -49,13 +49,17 @@ def exact_previous_snapshot(db, day, slot):
 
 
 def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
-                       allow_outside=False, source_accounting=None):
+                       allow_outside=False, source_accounting=None, vtos_period=None,
+                       gate_warnings=None, prior_gate_events=(), manual_list_replay=False,
+                       period_exceptions=None, sequence_exceptions=None):
     """Fail closed; keep rejected/out-of-window rows for inspection.
 
     Known batch periods use [start, end). Single mode has no explicit lower bound:
     the caller must identify the correct source period; use end as safety cutoff.
     """
     data = dict(file_dfs)
+    if vtos_period is not None and (start, end) != (vtos_period.opening, vtos_period.closing):
+        raise ValidationError("Mốc đối soát và mốc tồn VTOS không khớp.")
     for key in ('ton_cu', 'ton_moi'):
         if key not in data or data[key].empty:
             # Legacy reports cannot distinguish an absent snapshot from a genuine zero.
@@ -73,6 +77,16 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
                 raise ValidationError(f'{key}: thiếu cột {col}.')
         missing_id = blank_values(frame[Col.CONTAINER])
         duplicates = frame[Col.CONTAINER].duplicated(keep=False) & ~missing_id
+        if vtos_period is not None and key == "ton_moi" and duplicates.any() and sequence_exceptions is not None:
+            repeated = frame.loc[duplicates]
+            fields = [col for col in frame if col not in ("SourceRow", "OriginalSourceRow")]
+            identical = [cid for cid, rows in repeated.groupby(Col.CONTAINER) if len(rows[fields].drop_duplicates()) == 1]
+            if identical:
+                sequence_exceptions.append(repeated[repeated[Col.CONTAINER].isin(identical)].assign(RejectReason="TH2_IDENTICAL_CLOSING_ROW"))
+                frame = frame.loc[~(frame[Col.CONTAINER].isin(identical) & frame[Col.CONTAINER].duplicated())]
+                data[key] = frame
+                missing_id = blank_values(frame[Col.CONTAINER])
+                duplicates = frame[Col.CONTAINER].duplicated(keep=False) & ~missing_id
         bad = missing_id | duplicates
         if bad.any():
             record_source_rows(source_accounting, frame.loc[missing_id], "rejected", "MISSING_CONTAINER")
@@ -87,6 +101,8 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
     data['ton_cu'] = normalize_baseline(data['ton_cu'], 'opening_snapshot')
     rejected = []
     outside = []
+    unassigned = []
+    manual_conflicts = []
     for key, frame in list(data.items()):
         if key in ('ton_cu', 'ton_moi') or frame.empty:
             continue
@@ -104,6 +120,18 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
             (ts.isna() | ts.le(pd.Timestamp('1970-01-01')), "MISSING_OR_INVALID_TIME"),
         ):
             reason.loc[reason.isna() & failures] = label
+        if vtos_period is not None and key in {"gate_in", "gate_out"}:
+            from core.vtos_period import gate_event_keys
+            keys = gate_event_keys(frame, key)
+            duplicate_in_export = keys.duplicated(keep=False)
+            repeated = keys.isin(prior_gate_events)
+            if manual_list_replay and sequence_exceptions is not None:
+                disputed = frame.loc[reason.isna() & duplicate_in_export & ~repeated]
+                if not disputed.empty:
+                    manual_conflicts.append(disputed.assign(RejectReason="TH2_IDENTICAL_GATE_EVENT"))
+            else:
+                repeated |= duplicate_in_export
+            reason.loc[reason.isna() & repeated] = "REPEATED_VTOS_GATE_EVENT"
         bad = reason.notna()
         if bad.any():
             invalid = frame.loc[bad].assign(RejectReason=reason.loc[bad])
@@ -115,19 +143,39 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
             mask &= ts.ge(start)
         if end is not None:
             mask &= ts.lt(end)
+        if vtos_period is not None and start is not None and key in {"gate_in", "gate_out"}:
+            early = ~bad & ts.lt(start)
+            if early.any():
+                flagged = frame.loc[early].assign(WarningReason="GATE_BEFORE_OPENING")
+                from core.vtos_period import record_gate_timing_warning
+                record_gate_timing_warning(source_accounting, flagged)
+                if gate_warnings is not None:
+                    gate_warnings.append(flagged)
+                mask |= early
         if (~bad & ~mask).any():
-            out_of_period = frame.loc[~bad & ~mask].assign(RejectReason='OUTSIDE_PERIOD')
-            record_source_rows(source_accounting, out_of_period, "rejected", "OUTSIDE_PERIOD")
-            outside.append(out_of_period)
+            unresolved = ~bad & ~mask
+            if manual_list_replay and key in {"nhap_tau", "xuat_tau", "nhap_shifting", "xuat_shifting"}:
+                later = unresolved & ts.ge(end)
+                if later.any():
+                    held = frame.loc[later].assign(RejectReason="UNRESOLVED_PERIOD_PLACEMENT")
+                    record_source_rows(source_accounting, held, "rejected", "UNRESOLVED_PERIOD_PLACEMENT")
+                    unassigned.append(held)
+                unresolved &= ~later
+            if unresolved.any():
+                out_of_period = frame.loc[unresolved].assign(RejectReason='OUTSIDE_PERIOD')
+                record_source_rows(source_accounting, out_of_period, "rejected", "OUTSIDE_PERIOD")
+                outside.append(out_of_period)
         data[key] = frame.loc[mask].copy()
     if rejected:
         write_text_excel(pd.concat(rejected, ignore_index=True), report_folder / 'rejected_movements.xlsx')
         raise ValidationError('Giao dịch thiếu thời gian hoặc hướng; xem rejected_movements.xlsx.')
-    if outside:
-        write_text_excel(pd.concat(outside, ignore_index=True), report_folder / 'outside_period.xlsx')
+    if outside or unassigned:
+        write_text_excel(pd.concat(outside + unassigned, ignore_index=True), report_folder / 'outside_period.xlsx')
+        if period_exceptions is not None:
+            period_exceptions.extend(unassigned)
         # Source files sometimes cover longer periods. Until an explicit, verified profile
         # exists, do not silently discard rows or propagate an incorrectly scoped snapshot.
-        if not allow_outside:
+        if outside and (vtos_period is not None or not allow_outside):
             raise ValidationError('Có giao dịch ngoài kỳ; xem outside_period.xlsx và xác minh khoảng thời gian nguồn.')
     moves = [f for k, f in data.items() if k not in ('ton_cu', 'ton_moi') and not f.empty]
     if moves:
@@ -138,16 +186,27 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
             if col in combined:
                 conflicts |= grouped[col].transform(lambda values: values.nunique(dropna=False)).gt(1)
         if conflicts.any():
-            record_source_rows(source_accounting, combined.loc[conflicts], "rejected", "CONFLICTING_SAME_TIME")
-            write_text_excel(combined.loc[conflicts], report_folder / 'rejected_time_conflicts.xlsx')
-            raise ValidationError('Giao dịch cùng thời điểm có hướng/nguồn/thuộc tính xung đột; chưa xác định được thứ tự.')
+            same_time = combined.loc[conflicts]
+            if manual_list_replay and sequence_exceptions is not None:
+                manual_conflicts.append(same_time.assign(RejectReason="CONFLICTING_SAME_TIME"))
+            else:
+                record_source_rows(source_accounting, same_time, "rejected", "CONFLICTING_SAME_TIME")
+                write_text_excel(same_time, report_folder / 'rejected_time_conflicts.xlsx')
+                raise ValidationError('Giao dịch cùng thời điểm có hướng/nguồn/thuộc tính xung đột; chưa xác định được thứ tự.')
     sequence = movement_sequence(data)
     if not sequence['issues'].empty:
-        for label, rows in sequence["issues"].groupby("RejectReason", sort=False):
-            record_source_rows(source_accounting, rows, "rejected", label)
-        write_text_excel(sequence['issues'], report_folder / 'rejected_sequence.xlsx')
-        raise ValidationError('Chuỗi IN/OUT không hợp lệ; xem rejected_sequence.xlsx. Không tự xóa sự kiện.')
-    if len(sequence["expected"]) != sequence["balance"]:
+        if manual_list_replay and sequence_exceptions is not None:
+            manual_conflicts.append(sequence["issues"])
+        else:
+            for label, rows in sequence["issues"].groupby("RejectReason", sort=False):
+                record_source_rows(source_accounting, rows, "rejected", label)
+            write_text_excel(sequence['issues'], report_folder / 'rejected_sequence.xlsx')
+            raise ValidationError('Chuỗi IN/OUT không hợp lệ; xem rejected_sequence.xlsx. Không tự xóa sự kiện.')
+    if manual_conflicts:
+        review = pd.concat(manual_conflicts, ignore_index=True)
+        sequence_exceptions.append(review)
+        write_text_excel(review, report_folder / "manual_sequence_review.xlsx")
+    if not manual_list_replay and len(sequence["expected"]) != sequence["balance"]:
         raise ValidationError('Số tồn phát lại không cân bằng với tồn đầu và số dòng IN/OUT.')
     finalize_source_accounting(source_accounting, {**data, "ton_cu": file_dfs["ton_cu"]})
     return data

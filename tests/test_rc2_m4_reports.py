@@ -83,9 +83,14 @@ def test_required_write_failure_visible_to_cli_and_gui(completed, monkeypatch, f
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows path limit')
-def test_windows_long_carrier_workbook(tmp_path):
+def test_windows_long_carrier_workbook(tmp_path, monkeypatch):
     inp = tmp_path / 'inputs'
     fixture_sources(inp)
+    import config
+    profile = next(name for name, aliases in config.OPERATOR_MAPPING.items() if "VMC" in aliases)
+    aliases = config.OPERATOR_MAPPING[profile]
+    monkeypatch.delitem(config.OPERATOR_MAPPING, profile)
+    monkeypatch.setitem(config.OPERATOR_MAPPING, "Long internal test carrier " + "L" * 45, aliases)
     padding = max(1, 166 - len(str(tmp_path)))
     out = tmp_path / ('o' * padding)
     completed = ReconciliationPipeline().run(context(inp, out))

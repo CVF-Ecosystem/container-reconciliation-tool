@@ -188,7 +188,7 @@ TON_BAI_MAPPING = {
 
 def get_operator_list() -> List[str]:
     """Lấy danh sách các hãng tàu từ config."""
-    return list(CarrierRegistry().profiles)
+    return list(CarrierRegistry().recipients)
 
 
 def get_operator_codes(operator_name: str) -> List[str]:
@@ -298,6 +298,9 @@ def export_bien_dong_for_operator(
     Returns:
         Path đến file đã tạo hoặc None nếu lỗi
     """
+    registry = CarrierRegistry()
+    if registry.resolve(operator_name) not in registry.recipients:
+        return None
     try:
         # Lọc theo hãng
         df_filtered = filter_by_operator(df_bien_dong, operator_name)
@@ -420,9 +423,13 @@ def filter_incoming_containers(
     return df_incoming
 
 
-def _stock_template_sheets(closing, opening, gate_in, gate_out):
+def _stock_template_sheets(closing, opening, gate_in, gate_out, *, confirmed=False):
     stacking = filter_stacking_containers(closing, opening, gate_in, gate_out)
     incoming = filter_incoming_containers(gate_in)
+    if confirmed and not incoming.empty:
+        incoming = incoming.loc[incoming[Col.CONTAINER].isin(closing[Col.CONTAINER])
+                                & ~incoming[Col.CONTAINER].isin(stacking.get(Col.CONTAINER, []))]
+        incoming = incoming.drop_duplicates(Col.CONTAINER, keep="last")
     excluded = set(stacking.get(Col.CONTAINER, ())) | set(incoming.get(Col.CONTAINER, ()))
     main = closing.loc[~closing[Col.CONTAINER].isin(excluded)]
     sheets = {'TON BAI': _map_to_template(main, TON_BAI_MAPPING, TON_BAI_COLUMNS)}
@@ -433,27 +440,50 @@ def _stock_template_sheets(closing, opening, gate_in, gate_out):
     return sheets
 
 
-def prepare_carrier_email_workbooks(carrier: ScopedCarrierData, date_str: str):
+def prepare_carrier_email_workbooks(carrier: ScopedCarrierData, date_str: str, *, confirmed_window=False):
     """Apply the existing template layout after ownership and event linkage are settled."""
     workbooks = {}
+    if not carrier.profile.external_recipient:
+        return {}
     name = carrier.profile.name
-    if not carrier.gate_movements.empty:
+    if confirmed_window or not carrier.gate_movements.empty:
         workbooks[f'BIEN DONG - {name} - {date_str}.xlsx'] = {
             'BIEN DONG': _map_to_template(carrier.gate_movements, BIEN_DONG_MAPPING, BIEN_DONG_COLUMNS)
         }
-    if not carrier.closing.empty:
+    if confirmed_window or not carrier.closing.empty:
         workbooks[f'TON BAI - {name} - {date_str}.xlsx'] = _stock_template_sheets(
-            carrier.closing, carrier.opening, carrier.gate_in, carrier.gate_out
+            carrier.closing, carrier.opening, carrier.gate_in, carrier.gate_out, confirmed=confirmed_window
         )
     return workbooks
 
 
-def write_template_workbook(path, sheets):
+def carrier_workbook_metadata(report):
+    return {
+        "Carrier": report["carrier"],
+        "WindowStart": report["window"][0],
+        "WindowEnd": report["window"][1],
+        "StockAsOf": report["stock_as_of"],
+        "StockBasis": report["stock_basis"],
+        "ApprovalDigest": report["approval_digest"],
+        "ScheduleBasis": report["schedule_basis"],
+    }
+
+
+def write_template_workbook(path, sheets, *, carrier_report=None):
     with pd.ExcelWriter(path, engine='xlsxwriter', engine_kwargs={'options': {
         'strings_to_formulas': False, 'strings_to_urls': False
     }}) as writer:
         for name, frame in sheets.items():
             write_text_excel(frame, writer, sheet_name=name)
+        if carrier_report is not None:
+            metadata = carrier_workbook_metadata(carrier_report)
+            for key, value in metadata.items():
+                writer.book.set_custom_property(key, value)
+            first = metadata["WindowStart"].replace("T", " ")
+            last = metadata["WindowEnd"].replace("T", " ")
+            for sheet in writer.sheets.values():
+                sheet.set_header(f"&LBiến động: {first} đến {last}")
+                sheet.set_footer(f"&LTồn chốt: {metadata['StockAsOf'].replace('T', ' ')}")
 
 
 def export_ton_bai_for_operator_v55(
@@ -480,6 +510,9 @@ def export_ton_bai_for_operator_v55(
     Returns:
         Path đến file đã tạo hoặc None nếu lỗi
     """
+    registry = CarrierRegistry()
+    if registry.resolve(operator_name) not in registry.recipients:
+        return None
     try:
         # Lọc theo hãng
         df_filtered = filter_by_operator(df_ton_bai, operator_name)
@@ -523,6 +556,9 @@ def export_ton_bai_for_operator(
     Returns:
         Path đến file đã tạo hoặc None nếu lỗi
     """
+    registry = CarrierRegistry()
+    if registry.resolve(operator_name) not in registry.recipients:
+        return None
     try:
         # Lọc theo hãng
         df_filtered = filter_by_operator(df_ton_bai, operator_name)
@@ -595,8 +631,9 @@ def export_all_operators(
     from concurrent.futures import ThreadPoolExecutor, as_completed
     
     registry = CarrierRegistry()
-    if operators is None:
-        operators = list(registry.profiles)
+    requested = registry.recipients if operators is None else operators
+    operators = list(dict.fromkeys(name for code in requested
+                                   if (name := registry.resolve(code)) in registry.recipients))
     
     results = {}
     output_dir = Path(output_dir)
