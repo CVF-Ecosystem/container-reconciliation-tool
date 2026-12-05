@@ -187,7 +187,7 @@ def declared_gate_coverage(input_dir, period, explicit=None):
     if explicit is None and declared is None:
         shift = "morning" if period.slot == "8H" else "afternoon"
         nominal_start, nominal_end = resolve_carrier_report_window("VIMC Lines", period.closing.date(), shift)
-        return max(nominal_start, period.opening), nominal_end, "UNCONFIRMED_NOMINAL_VTOS_EXPORT"
+        return max(nominal_start, period.opening or nominal_start), nominal_end, "UNCONFIRMED_NOMINAL_VTOS_EXPORT"
     start, end = explicit or declared
     if (any(not isinstance(value, datetime) or value.tzinfo is not None for value in (start, end))
             or start >= end or end > period.closing):

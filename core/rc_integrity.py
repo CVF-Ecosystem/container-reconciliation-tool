@@ -143,7 +143,7 @@ def validate_and_scope(file_dfs, report_folder: Path, start=None, end=None, *,
             mask &= ts.ge(start)
         if end is not None:
             mask &= ts.lt(end)
-        if vtos_period is not None and key in {"gate_in", "gate_out"}:
+        if vtos_period is not None and start is not None and key in {"gate_in", "gate_out"}:
             early = ~bad & ts.lt(start)
             if early.any():
                 flagged = frame.loc[early].assign(WarningReason="GATE_BEFORE_OPENING")

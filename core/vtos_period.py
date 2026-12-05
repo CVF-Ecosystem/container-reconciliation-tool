@@ -29,14 +29,15 @@ def parse_local_timestamp(value):
 
 @dataclass(frozen=True)
 class VTOSPeriod:
-    opening: datetime
+    opening: datetime | None
     closing: datetime
+    allow_unknown_opening: bool = False
 
     def __post_init__(self):
-        if any(not isinstance(value, datetime) or value.tzinfo is not None
-               for value in (self.opening, self.closing)):
+        clocks = (self.closing,) if self.opening is None and self.allow_unknown_opening else (self.opening, self.closing)
+        if any(not isinstance(value, datetime) or value.tzinfo is not None for value in clocks):
             raise ValidationError("Mốc tồn VTOS phải là ngày giờ địa phương đầy đủ.")
-        if self.closing <= self.opening:
+        if self.opening is not None and self.closing <= self.opening:
             raise ValidationError("Mốc tồn cuối phải sau mốc tồn đầu.")
         if self.closing.time() not in (time(8), time(15)):
             raise ValidationError("Mốc tồn cuối phải đúng 08:00 hoặc 15:00.")
@@ -48,10 +49,10 @@ class VTOSPeriod:
     def evidence(self):
         return {
             "profile": PROFILE,
-            "opening_snapshot": self.opening.isoformat(),
+            "opening_snapshot": self.opening.isoformat() if self.opening else None,
             "closing_snapshot": self.closing.isoformat(),
-            "declared_gate_export_window": [self.opening.isoformat(), self.closing.isoformat()],
-            "complete_gate_export_confirmed": True,
+            "declared_gate_export_window": [self.opening.isoformat(), self.closing.isoformat()] if self.opening else None,
+            "complete_gate_export_confirmed": self.opening is not None,
             "early_gate_policy": "retain actual time and replay after the opening state",
             "closing_boundary": "exclusive",
         }

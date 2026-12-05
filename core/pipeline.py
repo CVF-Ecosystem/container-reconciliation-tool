@@ -72,6 +72,10 @@ class PipelineContext:
     final_results: Dict[str, Any] = field(default_factory=dict)
     stock_files: Dict[str, str] = field(default_factory=dict)
     stock_sheets: Dict[str, str] = field(default_factory=dict)
+    import_sheets: Dict[str, str] = field(default_factory=dict)
+    imported_sources: Optional[Dict[str, Any]] = None
+    import_gate_complete: Optional[bool] = None
+    import_diagnostic_only: bool = False
     vtos_period: Optional[VTOSPeriod] = None
     vtos_evidence: Dict[str, Any] = field(default_factory=dict)
     prior_replay: Optional[pd.DataFrame] = None
@@ -91,7 +95,7 @@ class PipelineContext:
 
     @property
     def manual_approval_pending(self):
-        return self.vtos_period is not None and not self.main_results.get("manual_stock_approved", False)
+        return self.vtos_period is not None and (not self.main_results.get("manual_stock_approved", False) or self.import_gate_complete is False or self.import_diagnostic_only)
     
     def notify(self, message: str, progress: Optional[int] = None):
         """Send status update and optional progress."""
@@ -133,6 +137,22 @@ class PipelineStep(ABC):
         return f"<{self.__class__.__name__}>"
 
 
+def _import_manifest_origins(ctx, manifest):
+    """Bind staged bytes to their original physical files in every source manifest."""
+    if ctx.imported_sources is None:
+        return manifest
+    from core.rc_manifest import sha256
+    if set(ctx.imported_sources) != set(ctx.files_to_process):
+        raise ValidationError("Nguồn nhập Excel không khớp vai trò đã chọn.")
+    for role, origin in ctx.imported_sources.items():
+        path = Path(origin["path"])
+        if sha256(path) != origin["sha256"] or manifest[role]["sha256"] != origin["sha256"]:
+            raise DataLoadError("File nguồn đã thay đổi trong khi nhập Excel.")
+        manifest[role]["original_path"] = str(path)
+        manifest[role]["original_name"] = path.name
+    return manifest
+
+
 # ============ CONCRETE STEPS ============
 
 class SetupStep(PipelineStep):
@@ -148,8 +168,20 @@ class SetupStep(PipelineStep):
             expected = (ctx.vtos_period.opening, ctx.vtos_period.closing, ctx.vtos_period.closing, ctx.vtos_period.slot)
             if (ctx.period_start, ctx.period_end, ctx.run_time, ctx.time_slot) != expected:
                 raise ValidationError("Mốc tồn VTOS không khớp với kỳ đang chạy.")
+            if ctx.period_start is None and (ctx.imported_sources is None or not ctx.import_diagnostic_only):
+                raise ValidationError("Thiếu giờ tồn đầu cho kỳ báo cáo.")
             ctx.vtos_evidence = ctx.vtos_period.evidence()
             ctx.vtos_evidence["manual_workflow"] = True
+            if ctx.imported_sources is not None:
+                ctx.vtos_evidence["source_mode"] = "SELECTED_EXCEL_IMPORT"
+                ctx.vtos_evidence["opening_stock_source"] = ctx.imported_sources.get("ton_cu")
+                ctx.vtos_evidence["opening_clock_confirmed"] = ctx.period_start is not None
+                ctx.vtos_evidence["diagnostic_only"] = ctx.import_diagnostic_only
+                ctx.vtos_evidence["complete_gate_export_confirmed"] = ctx.import_gate_complete is True
+                ctx.vtos_evidence["declared_gate_export_window"] = (
+                    [value.isoformat() for value in ctx.vtos_gate_window] if ctx.vtos_gate_window else None
+                )
+                ctx.vtos_evidence["imported_sources"] = ctx.imported_sources
             from reports.carrier_scope import declared_gate_coverage
             ctx.carrier_gate_coverage = declared_gate_coverage(ctx.input_dir, ctx.vtos_period, ctx.vtos_gate_window)
             start, end, declaration = ctx.carrier_gate_coverage
@@ -215,13 +247,16 @@ class FindFilesStep(PipelineStep):
         invalid_sheet_roles = ctx.stock_sheets.keys() - (ctx.files_to_process.keys() & set(STOCK_SOURCE_ROLES))
         if invalid_sheet_roles:
             raise ValidationError(f"Không có file tồn tương ứng: {', '.join(sorted(invalid_sheet_roles))}.")
+        invalid_import_sheets = ctx.import_sheets.keys() - ctx.files_to_process.keys()
+        if invalid_import_sheets or (ctx.import_sheets and ctx.imported_sources is None):
+            raise ValidationError("Lựa chọn sheet nhập Excel không khớp tệp đã chọn.")
         if ctx.vtos_period is not None:
             if "ton_cu" not in ctx.files_to_process:
                 raise ValidationError("Kỳ VTOS cần tệp tồn đầu độc lập tại mốc đã khai báo.")
-        ctx.input_manifest = source_manifest(
+        ctx.input_manifest = _import_manifest_origins(ctx, source_manifest(
             ctx.input_dir, ctx.files_to_process, source_accounting=ctx.source_accounting, gate_window=ctx.vtos_gate_window,
             manual_decisions=ctx.manual_decisions_path,
-        )
+        ))
         return ctx
 
 
@@ -239,6 +274,11 @@ class HandleMissingTonCuStep(PipelineStep):
         has_excel = 'ton_cu' in ctx.files_to_process
         if has_excel:
             ctx.baseline_origin = 'excel'
+        if ctx.vtos_period is not None and ctx.imported_sources is not None:
+            if not has_excel:
+                raise DataLoadError("Bộ Excel thiếu tệp TỒN CŨ.")
+            ctx.vtos_evidence["predecessor"] = None
+            return ctx
         if ctx.vtos_period is not None:
             from core.rc_publish import current_publication
             from core.vtos_period import verified_vtos_predecessor
@@ -292,12 +332,12 @@ class LoadDataStep(PipelineStep):
         # Sequential path until safe parallel split/validation parity is proven.
         ctx.file_dfs = load_all_data(
             ctx.files_to_process, ctx.input_dir, report_io_path(ctx.report_folder),
-            source_accounting=ctx.source_accounting, stock_sheets=ctx.stock_sheets,
+            source_accounting=ctx.source_accounting, stock_sheets={**ctx.stock_sheets, **ctx.import_sheets},
             manual_vtos=ctx.vtos_period is not None, legacy_meridiem=ctx.vtos_gate_roles == ("gate_in", "gate_out"),
         )
-        if source_manifest(ctx.input_dir, ctx.files_to_process,
+        if _import_manifest_origins(ctx, source_manifest(ctx.input_dir, ctx.files_to_process,
                            source_accounting=ctx.source_accounting, gate_window=ctx.vtos_gate_window,
-                           manual_decisions=ctx.manual_decisions_path) != ctx.input_manifest:
+                           manual_decisions=ctx.manual_decisions_path)) != ctx.input_manifest:
             raise DataLoadError('File nguồn thay đổi trong quá trình đọc.')
         if ctx.ton_cu_from_db is not None:
             ctx.file_dfs['ton_cu'] = ctx.ton_cu_from_db.copy()
@@ -377,13 +417,17 @@ class ValidateDataStep(PipelineStep):
                 digest for role in ("gate_in", "gate_out") for digest in gate_event_keys(ctx.file_dfs[role], role)
             )
             count = sum(map(len, ctx.early_gate_rows))
-            ctx.vtos_evidence["gate_before_opening"] = count
+            ctx.vtos_evidence["gate_before_opening"] = count if ctx.period_start else None
             if count:
+                policy = ("danh sách GATE chưa xác nhận đầy đủ; kết quả chỉ để kiểm tra"
+                          if ctx.import_gate_complete is False else "danh sách VTOS đã xác nhận")
                 ctx.quality_warnings.append(
-                    f"{count} dòng GATE có giờ trước mốc tồn đầu, được giữ theo danh sách VTOS đã xác nhận."
+                    f"{count} dòng GATE có giờ trước mốc tồn đầu, được giữ theo {policy}."
                 )
         if ctx.period_start is None:
-            ctx.quality_warnings.append('Single mode: chưa có mốc đầu kỳ tường minh; xác minh bộ file nguồn.')
+            warning = ("Dùng danh sách TỒN CŨ trong bộ Excel. Giờ tồn đầu chưa được xác nhận."
+                       if ctx.imported_sources is not None else "Chưa có mốc đầu kỳ tường minh; xác minh bộ file nguồn.")
+            ctx.quality_warnings.append(warning)
         missing = [key for key in (*INBOUND_KEYS, *OUTBOUND_KEYS) if key not in ctx.file_dfs]
         if missing:
             ctx.quality_warnings.append('Nguồn không cung cấp (cần xác nhận không phát sinh): ' + ', '.join(missing))
@@ -408,7 +452,7 @@ class ReconcileStep(PipelineStep):
         from core.reconciliation_engine import perform_reconciliation
         ctx.main_results = perform_reconciliation(
             ctx.file_dfs, report_io_path(ctx.report_folder), ctx.run_time,
-            period_scoped=ctx.period_start is not None and ctx.period_end is not None,
+            period_scoped=ctx.period_end is not None and (ctx.period_start is not None or ctx.vtos_period is not None),
             retain_replay_stock=ctx.vtos_period is not None,
             manual_list_replay=ctx.manual_list_replay,
         )
@@ -434,6 +478,11 @@ class ReconcileStep(PipelineStep):
                 period_exceptions=pd.concat(ctx.period_exceptions, ignore_index=True) if ctx.period_exceptions else None,
                 sequence_exceptions=pd.concat(ctx.sequence_exceptions, ignore_index=True) if ctx.sequence_exceptions else None,
             )
+            if ctx.import_gate_complete is False or ctx.import_diagnostic_only:
+                reviewed["b14_decisions_complete"] = reviewed["approved_stock"] is not None
+                reviewed["approved_stock"] = None
+                reviewed["approval_digest"] = None
+                ctx.quality_warnings.append("Kết quả chỉ để kiểm tra: nguồn GATE hoặc bàn giao kỳ trước chưa được xác minh.")
             main["manual_reconciliation"] = reviewed
             main["manual_approved_stock"] = reviewed["approved_stock"]
             main["manual_stock_approved"] = reviewed["approved_stock"] is not None
@@ -616,8 +665,8 @@ class BuildResultsStep(PipelineStep):
                 "closing": ctx.vtos_period.closing,
                 "opening": ctx.vtos_period.opening,
                 "stock_source": matching_stock_source(ctx.input_manifest.get("ton_moi"), ctx.vtos_period.closing),
-                "approved_stock": ctx.main_results["manual_approved_stock"],
-                "approval_digest": ctx.main_results["manual_approval_digest"],
+                "approved_stock": None if ctx.import_gate_complete is False or ctx.import_diagnostic_only else ctx.main_results["manual_approved_stock"],
+                "approval_digest": None if ctx.import_gate_complete is False or ctx.import_diagnostic_only else ctx.main_results["manual_approval_digest"],
                 "sources": [{
                     "opening": start,
                     "closing": end,
@@ -756,10 +805,10 @@ class ReconciliationPipeline:
                         raise
                     raise ReconciliationError(f"Pipeline step '{step.name}' failed: {exc}") from exc
             try:
-                if ctx.period_start is None or ctx.period_end is None:
-                    write_manifest(ctx, 'PREVIEW')
-                elif ctx.manual_approval_pending:
+                if ctx.manual_approval_pending:
                     write_manifest(ctx, "REVIEW_REQUIRED")
+                elif ctx.period_start is None or ctx.period_end is None:
+                    write_manifest(ctx, 'PREVIEW')
                 else:
                     write_manifest(ctx, 'SUCCESS')
                     publish_state(ctx.output_dir, ctx.run_id, ctx.report_folder)

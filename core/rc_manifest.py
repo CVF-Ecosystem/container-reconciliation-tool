@@ -193,7 +193,7 @@ def data_status(ctx):
     elif 'ton_moi' in ctx.file_dfs:
         issues.append('Missing opening stock evidence')
     if ctx.period_start is None or ctx.period_end is None:
-        return 'PREVIEW_ONLY'
+        return 'REVIEW_REQUIRED' if getattr(ctx, 'import_diagnostic_only', False) else 'PREVIEW_ONLY'
     actionable_duplicates = counts.get("duplicates_found", 0) > counts.get("explained_documentary_gaps", 0)
     if issues or actionable_duplicates or any(counts.get(k, 0) for k in (
         'chenh_lech_am', 'chenh_lech_duong', 'sai_thong_tin', 'operator_mismatch',

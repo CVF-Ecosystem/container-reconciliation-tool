@@ -215,9 +215,9 @@ class App(ttkb.Window):
     
     def setup_keyboard_shortcuts(self):
         """V5.0: Setup keyboard shortcuts for quick actions."""
-        self.bind('<F5>', lambda e: self.open_batch_dialog())
-        self.bind('<Control-r>', lambda e: self.open_batch_dialog())
-        self.bind('<Control-R>', lambda e: self.open_batch_dialog())
+        self.bind('<F5>', lambda e: self.open_excel_import())
+        self.bind('<Control-r>', lambda e: self.open_excel_import())
+        self.bind('<Control-R>', lambda e: self.open_excel_import())
         self.bind('<Control-o>', lambda e: self.open_output_folder())
         self.bind('<Control-O>', lambda e: self.open_output_folder())
         self.bind('<Control-d>', lambda e: self.open_web_dashboard())
@@ -232,7 +232,7 @@ class App(ttkb.Window):
         """Show keyboard shortcuts help dialog."""
         help_text = """⌨️ KEYBOARD SHORTCUTS
 
-F5 / Ctrl+R    Run Reconciliation
+F5 / Ctrl+R    Nhập Excel
 Ctrl+O         Open Latest Report
 Ctrl+D         Open Web Dashboard
 Ctrl+E         Export Data
@@ -243,7 +243,7 @@ F1             Show this help
     def update_language(self):
         """V5.0: Update all button texts when language changes (live switching)."""
         try:
-            self.batch_button.config(text=t("gui_run_reconciliation"))
+            self.batch_button.config(text=t("gui_import_excel"))
             self.open_report_button.config(text=t("gui_open_latest_report"))
             self.open_bi_button.config(text=t("gui_open_bi_dashboard"))
             self.open_web_button.config(text=t("gui_open_web_dashboard"))
@@ -352,7 +352,7 @@ F1             Show this help
         button_frame = ttkb.Frame(main_frame)
         button_frame.grid(row=1, column=0, pady=(10, 20), sticky="w")
         
-        self.batch_button = ttkb.Button(button_frame, text=t("gui_run_reconciliation"), command=self.open_batch_dialog, width=22, bootstyle=PRIMARY)
+        self.batch_button = ttkb.Button(button_frame, text=t("gui_import_excel"), command=self.open_excel_import, width=22, bootstyle=PRIMARY)
         self.batch_button.pack(side=tk.LEFT, padx=5)
         
         self.open_report_button = ttkb.Button(button_frame, text=t("gui_open_latest_report"), command=self.open_output_folder, width=22, bootstyle=SECONDARY)
@@ -378,13 +378,6 @@ F1             Show this help
         self.clear_data_button = ttkb.Button(button_frame2, text=t("gui_clear_data"), command=self.clear_data, width=20, bootstyle=(DANGER, OUTLINE))
         self.clear_data_button.pack(side=tk.LEFT, padx=5)
 
-        self.vtos_single_button = ttkb.Button(button_frame2, text="Một kỳ VTOS", command=self.start_vtos_reconciliation,
-                                              width=16, bootstyle=PRIMARY)
-        self.vtos_single_button.pack(side=tk.LEFT, padx=5)
-        self.vtos_batch_button = ttkb.Button(button_frame2, text="Nhiều kỳ VTOS", command=self.open_vtos_batch_dialog,
-                                             width=16, bootstyle=PRIMARY)
-        self.vtos_batch_button.pack(side=tk.LEFT, padx=5)
-        
         # Log frame
         self.log_frame = ttkb.LabelFrame(main_frame, text="Activity Log")
         self.log_frame.grid(row=3, column=0, sticky="nsew")
@@ -441,6 +434,14 @@ F1             Show this help
         """Mở dialog Export Data"""
         ExportDialog(self)
     
+    def open_excel_import(self):
+        from gui.excel_import_dialog import ExcelImportDialog
+        current = getattr(self, "excel_import_window", None)
+        if current is not None and current.winfo_exists():
+            current.lift()
+            return
+        self.excel_import_window = ExcelImportDialog(self, config.OUTPUT_DIR)
+
     def open_batch_dialog(self):
         """Mở dialog Batch Mode"""
         BatchModeDialog(self)
@@ -473,6 +474,10 @@ F1             Show this help
         try:
             output_dir = config.OUTPUT_DIR
             
+            recent = getattr(self, "latest_report_folder", None)
+            if recent and Path(recent).is_dir():
+                os.startfile(str(recent))
+                return
             publication = current_publication(output_dir)
             if publication is not None:
                 os.startfile(str(publication.report_folder))
@@ -629,8 +634,6 @@ F1             Show this help
     def set_gui_state(self, processing: bool):
         state = tk.DISABLED if processing else tk.NORMAL
         self.batch_button.config(state=state)
-        self.vtos_single_button.config(state=state)
-        self.vtos_batch_button.config(state=state)
         self.settings_button.config(state=state)
         
         if processing:

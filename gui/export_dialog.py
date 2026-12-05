@@ -292,7 +292,12 @@ class HangTauExportDialog(ttkb.Toplevel):
         slot = SHIFT_SLOTS[ca]
         period = period_for_slot(target_date, slot)
         try:
-            output_dir = config.OUTPUT_DIR
+            output_dir = getattr(getattr(self, "parent_app", None), "source_output", config.OUTPUT_DIR)
+            selected = getattr(getattr(self, "parent_app", None), "selected_report", None)
+            if selected is not None:
+                publication = current_publication(output_dir)
+                if publication is None or Path(publication.report_folder).resolve() != selected.resolve():
+                    raise ValueError("Báo cáo đang xem chưa được chốt để xuất cho hãng.")
             sheets, (start, end) = _published_carrier_package(output_dir, profile, period, slot)
             time_range = f"{start:%d/%m %H:%M} - {end:%d/%m %H:%M}"
             if not sheets:
